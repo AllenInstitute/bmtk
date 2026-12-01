@@ -171,6 +171,12 @@ def concat_array(array, count=None):
     the joined size is checked at run time.
     """
     count = _static_int(count if count is not None else array.size())
+    if count == 0:
+        # TensorFlow's eager TensorArray.concat() cannot join zero elements.
+        shape = array.element_shape
+        if shape.rank is not None and shape[1:].is_fully_defined():
+            return tf.zeros([0] + shape[1:].as_list(), array.dtype)
+        return array.concat()
     if count is not None:
         return concat([array.read(index) for index in range(count)])
     value = array.concat()

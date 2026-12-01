@@ -162,6 +162,17 @@ def test_time_segments(small_limits):
         large_tensors.time_segments(2, [11])
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_concat_array_of_an_empty_array_is_empty(compiled):
+    def run():
+        array = tf.TensorArray(tf.float32, size=0, dynamic_size=True, infer_shape=False,
+                               element_shape=tf.TensorShape([None]))
+        return large_tensors.concat_array(array)
+
+    result = tf.function(run)() if compiled else run()
+    assert result.shape == (0,) and result.dtype == tf.float32
+
+
 def test_single_element_beyond_the_limit_is_rejected(small_limits):
     with pytest.raises(ValueError, match="single element"):
         large_tensors._chunk_bounds(2, 11)
