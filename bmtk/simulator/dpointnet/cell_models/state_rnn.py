@@ -299,14 +299,6 @@ class ExplicitStateRNN(tf.keras.layers.RNN):
                     )
                     for shape in element_shapes
                 ]
-                arrays = tuple(
-                    tf.raw_ops.EmptyTensorList(
-                        element_shape=list_shape,
-                        max_num_elements=-1,
-                        element_dtype=dtype,
-                    )
-                    for dtype, list_shape in zip(flat_dtypes, list_shapes)
-                )
                 carrier = (
                     (tf.identity(self.cell.recurrent_weight_values),)
                     if carry_weights
@@ -352,24 +344,45 @@ class ExplicitStateRNN(tf.keras.layers.RNN):
                         output_arrays,
                     ) + weight_carrier + step_noise_index
 
-                result = tf.while_loop(
-                    lambda index, *_: index < length,
-                    direct_step,
-                    (tf.constant(0), tuple(states), arrays) + carrier + noise_index,
-                    parallel_iterations=32,
-                )
-                _, states, arrays = result[:3]
+                # Recordings beyond 2**31 elements run as several loops whose lists are
+                # stacked as each ends (see large_tensors.time_segments).
+                carry = tuple(states), carrier + noise_index
+                pieces = [[] for _ in flat_dtypes]
+                for start, stop in large_tensors.time_segments(
+                    sequences.shape[1],
+                    [large_tensors._static_elements(shape) for shape in element_shapes],
+                ):
+                    arrays = tuple(
+                        tf.raw_ops.EmptyTensorList(
+                            element_shape=list_shape,
+                            max_num_elements=-1,
+                            element_dtype=dtype,
+                        )
+                        for dtype, list_shape in zip(flat_dtypes, list_shapes)
+                    )
+                    end = length if stop is None else stop
+                    result = tf.while_loop(
+                        lambda index, *_, end=end: index < end,
+                        direct_step,
+                        (tf.constant(start), carry[0], arrays) + carry[1],
+                        parallel_iterations=32,
+                    )
+                    carry = tuple(result[1]), tuple(result[3:])
+                    for piece, array, dtype, list_shape, element_shape in zip(
+                        pieces, result[2], flat_dtypes, list_shapes, element_shapes
+                    ):
+                        piece.append(large_tensors.stack_list(
+                            array, element_shape, dtype,
+                            length=None if stop is None else stop - start,
+                            list_shape=list_shape,
+                        ))
+                states = carry[0]
                 stacked = tuple(
                     tf.ensure_shape(
-                        large_tensors.stack_list(
-                            array, element_shape, dtype, length=sequences.shape[1],
-                            list_shape=list_shape,
-                        ),
+                        large_tensors.concat(piece),
                         tf.TensorShape([sequences.shape[1]]).concatenate(element_shape),
                     )
-                    for array, dtype, list_shape, element_shape in zip(
-                        arrays, flat_dtypes, list_shapes, element_shapes
-                    )
+                    for piece, element_shape in zip(pieces, element_shapes)
                 )
                 flat_sequence = tuple(
                     tf.transpose(

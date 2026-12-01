@@ -59,6 +59,26 @@ def require_stackable(count, per_item, what):
         raise ValueError(f"{what} would stack {count * per_item} elements. {_LIMIT_MESSAGE}")
 
 
+def time_segments(length, per_step_sizes):
+    """Static ``(start, stop)`` step ranges whose recordings each stay below the limit.
+
+    A loop that records ``per_step_sizes`` elements per step per output can run once per
+    range and stack each range's list as soon as it ends, so at most two copies of the
+    recording coexist (instead of a full list, its gathered parts and the joined result).
+    Returns ``[(0, None)]`` when the length or a size is not static.
+    """
+    sizes = list(per_step_sizes)
+    if length is None or None in sizes:
+        return [(0, None)]
+    largest = max(sizes, default=0)
+    if length * largest <= MAX_ELEMENTS:
+        return [(0, length)]
+    if largest > MAX_ELEMENTS:
+        raise ValueError(f"A single step of {largest} values exceeds 2**31 - 1 elements.")
+    step = MAX_ELEMENTS // largest
+    return [(start, min(length, start + step)) for start in range(0, length, step)]
+
+
 def concat(values, axis=0):
     """``tf.concat`` that never joins more than ``MAX_INPUTS`` tensors into a large result."""
     values = list(values)

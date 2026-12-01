@@ -127,6 +127,15 @@ def test_concat_array_static_count_and_dynamic_check(small_limits, compiled):
         dynamic(tf.constant(3))
 
 
+def test_time_segments(small_limits):
+    assert large_tensors.time_segments(None, [3]) == [(0, None)]
+    assert large_tensors.time_segments(5, [3, None]) == [(0, None)]
+    assert large_tensors.time_segments(3, [3, 2]) == [(0, 3)]
+    assert large_tensors.time_segments(7, [3, 2]) == [(0, 3), (3, 6), (6, 7)]
+    with pytest.raises(ValueError, match="single step"):
+        large_tensors.time_segments(2, [11])
+
+
 def test_single_element_beyond_the_limit_is_rejected(small_limits):
     with pytest.raises(ValueError, match="single element"):
         large_tensors._chunk_bounds(2, 11)
@@ -171,12 +180,23 @@ def test_rollout_values_and_gradients_unchanged_by_chunked_assembly(monkeypatch,
     monkeypatch.setattr(large_tensors, "MAX_ELEMENTS", limit)
     monkeypatch.setattr(large_tensors, "MAX_INPUTS", 3)
     calls = []
-    original = large_tensors._chunk_bounds
-    monkeypatch.setattr(large_tensors, "_chunk_bounds", lambda *a: calls.append(a) or original(*a))
+    chunk_bounds, time_segments = large_tensors._chunk_bounds, large_tensors.time_segments
+    monkeypatch.setattr(large_tensors, "_chunk_bounds", lambda *a: calls.append(a) or chunk_bounds(*a))
+
+    def recorded_segments(*args):
+        bounds = time_segments(*args)
+        if len(bounds) > 1:
+            calls.append(bounds)
+        return bounds
+
+    monkeypatch.setattr(large_tensors, "time_segments", recorded_segments)
     actual = _rollout(route)
-    assert calls, "the chunked path was not taken"
-    for got, want in zip(tf.nest.flatten(actual), tf.nest.flatten(expected)):
+    assert calls, "neither segmented loops nor chunked stacks were used"
+    for got, want in zip(actual[0], expected[0]):
         np.testing.assert_array_equal(got.numpy(), want.numpy())
+    # Separate segment loops may sum per-step weight-gradient contributions in another order.
+    for got, want in zip(actual[1], expected[1]):
+        np.testing.assert_allclose(got.numpy(), want.numpy(), rtol=1e-6, atol=0)
 
 
 @pytest.mark.skipif(
@@ -186,7 +206,10 @@ def test_rollout_values_and_gradients_unchanged_by_chunked_assembly(monkeypatch,
 def test_stack_list_beyond_two_to_the_31_on_gpu():
     """TensorFlow's own TensorListStack loses this result on the GPU (TF 2.21); the helper must not."""
     for gpu in tf.config.list_physical_devices("GPU"):
-        tf.config.experimental.set_memory_growth(gpu, True)
+        try:
+            tf.config.experimental.set_memory_growth(gpu, True)
+        except RuntimeError:  # already initialized by an earlier test
+            pass
     steps, neurons = 480, 4_659_589  # 2,236,602,720 float16 elements
     hot = (np.arange(steps) * 7919) % neurons
     with tf.device("/GPU:0"):
