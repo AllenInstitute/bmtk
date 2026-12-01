@@ -5,6 +5,7 @@ from typing import NamedTuple
 import tensorflow as tf
 from tensorflow.python.eager import record
 
+from . import large_tensors
 from .segmented_recompute import SegmentedRecomputeRunner
 from .loss_functions.synchronization_loss import _gather_population_traces
 
@@ -242,7 +243,7 @@ class _StatisticsCollector:
         return (
             counts
             + tuple(
-                tf.transpose(array.concat())[..., spec.window[0]:spec.window[1]]
+                tf.transpose(large_tensors.concat_array(array, self.runner.n_chunks))[..., spec.window[0]:spec.window[1]]
                 for array, spec in zip(traces, self.sampled_traces)
             )
             + tuple(

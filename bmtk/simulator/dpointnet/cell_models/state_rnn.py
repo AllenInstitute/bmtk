@@ -4,6 +4,8 @@ from contextvars import ContextVar
 
 import tensorflow as tf
 
+from .. import large_tensors
+
 _ROLLOUT_CONSTANTS = ContextVar("dpointnet_rollout_constants", default=())
 _PREPARED_NOISE = ContextVar("dpointnet_prepared_cpu_poisson", default=())
 
@@ -359,11 +361,9 @@ class ExplicitStateRNN(tf.keras.layers.RNN):
                 _, states, arrays = result[:3]
                 stacked = tuple(
                     tf.ensure_shape(
-                        tf.raw_ops.TensorListStack(
-                            input_handle=array,
-                            element_shape=list_shape,
-                            element_dtype=dtype,
-                            num_elements=-1,
+                        large_tensors.stack_list(
+                            array, element_shape, dtype, length=sequences.shape[1],
+                            list_shape=list_shape,
                         ),
                         tf.TensorShape([sequences.shape[1]]).concatenate(element_shape),
                     )
@@ -400,6 +400,17 @@ class ExplicitStateRNN(tf.keras.layers.RNN):
                         )
                     return output, next_states
 
+                if self.return_sequences:
+                    # Keras stacks one tensor per step, which TensorFlow's GPU
+                    # concatenation cannot do beyond 2**31 elements.
+                    length = sequences.shape[0 if getattr(self, "time_major", False) else 1]
+                    batch = sequences.shape[1 if getattr(self, "time_major", False) else 0]
+                    for shape in tf.nest.flatten(self.cell.output_size):
+                        large_tensors.require_stackable(
+                            length,
+                            large_tensors._static_elements(tf.TensorShape([batch]).concatenate(shape)),
+                            "The Keras RNN loop",
+                        )
                 last, sequence, states = tf.keras.backend.rnn(
                     step,
                     sequences,

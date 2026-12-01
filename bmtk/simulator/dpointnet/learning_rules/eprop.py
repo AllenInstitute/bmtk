@@ -1,5 +1,7 @@
 import tensorflow as tf
 
+from .. import large_tensors
+
 from .base import LearningRule, WeightSurface
 
 
@@ -189,7 +191,13 @@ class EPropLearningRule(LearningRule):
             ),
             parallel_iterations=1,
         )
-        refractory_masks = tf.transpose(refractory_masks.stack(), [1, 0, 2])
+        refractory_masks = tf.transpose(
+            large_tensors.stack_array(
+                refractory_masks, length=observations.spikes.shape[1],
+                element_shape=[observations.spikes.shape[0], n_neurons],
+            ),
+            [1, 0, 2],
+        )
         return tf.where(refractory_masks, tf.zeros_like(derivative), derivative)
 
     def _edge_gradients(self, surface, observations, pseudo_derivative):
@@ -354,7 +362,7 @@ class EPropLearningRule(LearningRule):
             (tf.constant(0, tf.int32), tf.constant(0, tf.int32), gradients),
             parallel_iterations=1,
         )
-        gradient = gradients.concat()
+        gradient = large_tensors.concat_array(gradients)
         if self.gradient_clip_norm is not None:
             gradient = tf.clip_by_norm(gradient, self.gradient_clip_norm)
         return tf.cast(gradient, surface.variable.dtype)

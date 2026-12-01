@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import tensorflow as tf
 from tensorflow.python.eager import record
 
+from . import large_tensors
 from .acceleration import record_rollout_acceleration
 from .cell_models.glif3_cell import GLIF3Cell, _primal_with_vjp
 from .cell_models.nest_dynamics import spike_reset
@@ -242,11 +243,8 @@ class _RecordedSequence(tf.keras.layers.Layer):
                 parallel_iterations=1,
             )
         stacked = tuple(
-            tf.raw_ops.TensorListStack(
-                input_handle=array, element_shape=list_shape,
-                element_dtype=dtype, num_elements=-1,
-            )
-            for array, list_shape, dtype in zip(arrays, list_shapes, dtypes)
+            large_tensors.stack_list(array, shape, dtype, length=length, list_shape=list_shape)
+            for array, list_shape, dtype, shape in zip(arrays, list_shapes, dtypes, shapes)
         )
         sequences = tuple(
             tf.ensure_shape(
