@@ -4,6 +4,8 @@ from contextvars import ContextVar
 
 import tensorflow as tf
 
+from .. import large_tensors
+
 _ROLLOUT_CONSTANTS = ContextVar("dpointnet_rollout_constants", default=())
 _PREPARED_NOISE = ContextVar("dpointnet_prepared_cpu_poisson", default=())
 
@@ -84,6 +86,26 @@ def _prepared_poisson_admitted(cell, sequences):
         return False
     entries = int(length) * int(batch) * sum(int(_poisson_width(net)) for net in internal)
     return entries * 8 <= PREPARED_POISSON_BUDGET_BYTES
+
+
+def _require_recording_fits(output_size, sequences_shape, time_major, packed):
+    """Raise before a Keras loop stacks a statically known recording beyond 2**31 elements.
+
+    Keras stacks one tensor per step, which TensorFlow's GPU concatenation cannot do
+    beyond that size. ``packed`` counts all outputs as the single per-step tensor the
+    compact unrolled loop concatenates them into.
+    """
+    sequences_shape = tf.TensorShape(sequences_shape)
+    length = sequences_shape[0 if time_major else 1]
+    batch = sequences_shape[1 if time_major else 0]
+    sizes = [
+        large_tensors._static_elements(tf.TensorShape([batch]).concatenate(shape))
+        for shape in tf.nest.flatten(output_size)
+    ]
+    if packed:
+        sizes = [None if None in sizes else sum(sizes)]
+    for size in sizes:
+        large_tensors.require_stackable(length, size, "The Keras RNN loop")
 
 
 def _prepare_cpu_poisson(cell, sequences, states, budget_bytes=PREPARED_POISSON_BUDGET_BYTES):
@@ -297,14 +319,6 @@ class ExplicitStateRNN(tf.keras.layers.RNN):
                     )
                     for shape in element_shapes
                 ]
-                arrays = tuple(
-                    tf.raw_ops.EmptyTensorList(
-                        element_shape=list_shape,
-                        max_num_elements=-1,
-                        element_dtype=dtype,
-                    )
-                    for dtype, list_shape in zip(flat_dtypes, list_shapes)
-                )
                 carrier = (
                     (tf.identity(self.cell.recurrent_weight_values),)
                     if carry_weights
@@ -350,26 +364,45 @@ class ExplicitStateRNN(tf.keras.layers.RNN):
                         output_arrays,
                     ) + weight_carrier + step_noise_index
 
-                result = tf.while_loop(
-                    lambda index, *_: index < length,
-                    direct_step,
-                    (tf.constant(0), tuple(states), arrays) + carrier + noise_index,
-                    parallel_iterations=32,
-                )
-                _, states, arrays = result[:3]
+                # Recordings beyond 2**31 elements run as several loops whose lists are
+                # stacked as each ends (see large_tensors.time_segments).
+                carry = tuple(states), carrier + noise_index
+                pieces = [[] for _ in flat_dtypes]
+                for start, stop in large_tensors.time_segments(
+                    sequences.shape[1],
+                    [large_tensors._static_elements(shape) for shape in element_shapes],
+                ):
+                    arrays = tuple(
+                        tf.raw_ops.EmptyTensorList(
+                            element_shape=list_shape,
+                            max_num_elements=-1,
+                            element_dtype=dtype,
+                        )
+                        for dtype, list_shape in zip(flat_dtypes, list_shapes)
+                    )
+                    end = length if stop is None else stop
+                    result = tf.while_loop(
+                        lambda index, *_, end=end: index < end,
+                        direct_step,
+                        (tf.constant(start), carry[0], arrays) + carry[1],
+                        parallel_iterations=32,
+                    )
+                    carry = tuple(result[1]), tuple(result[3:])
+                    for piece, array, dtype, list_shape, element_shape in zip(
+                        pieces, result[2], flat_dtypes, list_shapes, element_shapes
+                    ):
+                        piece.append(large_tensors.stack_list(
+                            array, element_shape, dtype,
+                            length=None if stop is None else stop - start,
+                            list_shape=list_shape,
+                        ))
+                states = carry[0]
                 stacked = tuple(
                     tf.ensure_shape(
-                        tf.raw_ops.TensorListStack(
-                            input_handle=array,
-                            element_shape=list_shape,
-                            element_dtype=dtype,
-                            num_elements=-1,
-                        ),
+                        large_tensors.concat(piece),
                         tf.TensorShape([sequences.shape[1]]).concatenate(element_shape),
                     )
-                    for array, dtype, list_shape, element_shape in zip(
-                        arrays, flat_dtypes, list_shapes, element_shapes
-                    )
+                    for piece, element_shape in zip(pieces, element_shapes)
                 )
                 flat_sequence = tuple(
                     tf.transpose(
@@ -381,6 +414,11 @@ class ExplicitStateRNN(tf.keras.layers.RNN):
                 sequence = tf.nest.pack_sequence_as(self.cell.output_size, flat_sequence)
                 last = tf.nest.map_structure(lambda value: value[:, -1], sequence)
             elif hasattr(self, "inner_loop") and not compact_unroll:
+                if self.return_sequences:
+                    _require_recording_fits(
+                        self.cell.output_size, sequences.shape,
+                        getattr(self, "time_major", False), packed=False,
+                    )
                 last, sequence, states = self.inner_loop(
                     sequences, states, mask, training=training
                 )
@@ -400,6 +438,11 @@ class ExplicitStateRNN(tf.keras.layers.RNN):
                         )
                     return output, next_states
 
+                if self.return_sequences:
+                    _require_recording_fits(
+                        self.cell.output_size, sequences.shape,
+                        getattr(self, "time_major", False), packed=compact_unroll,
+                    )
                 last, sequence, states = tf.keras.backend.rnn(
                     step,
                     sequences,

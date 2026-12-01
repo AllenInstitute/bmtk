@@ -1,6 +1,8 @@
 import tensorflow as tf
 from tensorflow.python.eager import record
 
+from . import large_tensors
+
 _PACKED_SPIKES_PER_WORD = 63
 # int64 keeps every packing op on GPU; int32 bitwise/pad/reshape/cast GPU kernels
 # keep their data in host memory, which copied each boundary state to the host.
@@ -160,7 +162,7 @@ class SegmentedRecomputeRunner:
 
     def _assemble_chunks(self, array, output_spec, inputs):
         chunks = tuple(array.read(index) for index in range(self.n_chunks))
-        sequence = chunks[0] if self.n_chunks == 1 else tf.concat(chunks, axis=1)
+        sequence = large_tensors.concat(chunks, axis=1)
         output_shape = output_spec.shape
         output_rank = getattr(output_shape, "rank", None)
         if output_rank is None and output_shape is not None:
@@ -472,11 +474,7 @@ class SegmentedRecomputeRunner:
             input_chunks = tuple(
                 input_gradients[0].read(index) for index in range(self.n_chunks)
             )
-            input_gradient = (
-                input_chunks[0]
-                if self.n_chunks == 1
-                else tf.concat(input_chunks, axis=1)
-            )
+            input_gradient = large_tensors.concat(input_chunks, axis=1)
             input_gradient = tf.ensure_shape(input_gradient, inputs.shape)
         else:
             input_gradient = None

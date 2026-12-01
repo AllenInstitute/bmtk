@@ -43,6 +43,7 @@ import numpy as np
 import tensorflow as tf
 from tensorflow.python.eager import record
 
+from . import large_tensors
 from .acceleration import record_rollout_acceleration
 from .cell_models.glif3_cell import GLIF3Cell
 from .cell_models.state_rnn import (
@@ -1272,7 +1273,7 @@ class DirectRecordedAdjointRunner:
                         # [chunks, rows, chunk_size] -> [rows, chunks * chunk_size]; the
                         # padded tail of a short last chunk is sliced off by the windows.
                         columns = tf.reshape(
-                            tf.transpose(streamed_traces.stack(), [1, 0, 2]), [trace_plan["total"], -1],
+                            tf.transpose(large_tensors.stack_array(streamed_traces, length=self.n_chunks), [1, 0, 2]), [trace_plan["total"], -1],
                         )
                         offset = 0
                         for spec, extent in zip(sampled_traces, trace_plan["extents"]):
@@ -1291,9 +1292,10 @@ class DirectRecordedAdjointRunner:
                     # stack and the windows shift by ``delay`` instead: TensorFlow's int32
                     # StridedSlice is a host-memory kernel on GPUs, so slicing them off
                     # would round-trip the whole record through the host.
-                    stacked = tf.raw_ops.TensorListStack(
-                        input_handle=words, element_shape=tf.constant([batch, step.words], tf.int32),
-                        element_dtype=tf.int32, num_elements=length + step.delay,
+                    stacked = large_tensors.stack_list(
+                        words, (batch, step.words), tf.int32, length=length + step.delay,
+                        list_shape=tf.constant([batch, step.words], tf.int32),
+                        num_elements=length + step.delay,
                     )
                     counts = tuple(
                         record_counts(stacked, neurons, begin + step.delay, end + step.delay)

@@ -6,6 +6,7 @@ from tensorflow.python.ops import handle_data_util
 
 from .segmented_recompute import _PACKED_CHECKPOINT_DTYPE, _pack_spikes, _unpack_spikes
 from .custom_ops import csr_spike_ops
+from . import large_tensors
 
 
 def _floating32(value):
@@ -262,14 +263,18 @@ class TemporalAdjointRunner:
         outputs = tuple(
             tf.ensure_shape(
                 tf.transpose(
-                    array.stack(), [1, 0] + list(range(2, len(tf.TensorShape(shape)) + 2))
+                    large_tensors.stack_array(array, length=inputs.shape[1]),
+                    [1, 0] + list(range(2, len(tf.TensorShape(shape)) + 2)),
                 ),
                 tf.TensorShape(inputs.shape[:2]).concatenate(shape),
             )
             for array, shape in zip(arrays, shapes)
         )
         if capture_currents:
-            return outputs, state, currents.stack()
+            return outputs, state, large_tensors.stack_array(
+                currents, length=inputs.shape[1],
+                element_shape=[inputs.shape[0], self.cell._n_neurons * self.cell._n_syn_basis],
+            )
         return outputs, state
 
     def _forward(self, inputs, initial_state, probe_steps=()):
@@ -377,7 +382,8 @@ class TemporalAdjointRunner:
         sequences = tuple(
             tf.ensure_shape(
                 tf.transpose(
-                    value.stack(), [1, 0] + list(range(2, value.element_shape.rank + 1))
+                    large_tensors.stack_array(value, length=inputs.shape[1]),
+                    [1, 0] + list(range(2, value.element_shape.rank + 1)),
                 ),
                 tf.TensorShape(inputs.shape[:2]).concatenate(shape),
             )
@@ -558,9 +564,15 @@ class TemporalAdjointRunner:
             variable_gradients = self.cell.restore_segmented_variable_gradients(
                 variables, variable_gradients
             )
-        diagnostics = tuple(array.stack() for array in captured) if capture else ()
+        diagnostics = tuple(large_tensors.stack_array(array) for array in captured) if capture else ()
         return (
-            tf.transpose(input_gradients.stack(), (1, 0, 2)),
+            tf.transpose(
+                large_tensors.stack_array(
+                    input_gradients, length=inputs.shape[1],
+                    element_shape=[inputs.shape[0], inputs.shape[2]],
+                ),
+                (1, 0, 2),
+            ),
             cotangents,
             variable_gradients,
             diagnostics,

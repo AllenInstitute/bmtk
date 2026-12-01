@@ -70,6 +70,16 @@ compute, recurrent layout storage is respectively 8/6 bytes per edge plus
 neuron state, delay history, external inputs, current accumulators, upload
 temporaries and allocator reservations also need headroom.
 
+Single-process inference also keeps every recorded step on the GPU and stacks
+the recording into one ``[time, batch, neurons]`` tensor: plan for about two
+copies of ``time x batch x neurons x 4`` bytes (FP32) in addition to the
+connectivity. TensorFlow's GPU concatenation silently writes only part of
+results above 2**31 - 1 elements when it joins one tensor per step (verified with
+TensorFlow 2.21), so DPointNet assembles such recordings from chunks below that
+size (``bmtk.simulator.dpointnet.large_tensors``) and raises where a size is
+not known in advance. Neuron-partitioned inference decodes spikes in short
+windows and does not hold the full recording.
+
 Canonical FP32 weights and the canonical-to-compute permutation remain on the
 CPU for export and restoration. The cell constructs compact device connectivity
 directly instead of first allocating the standard GPU representation.

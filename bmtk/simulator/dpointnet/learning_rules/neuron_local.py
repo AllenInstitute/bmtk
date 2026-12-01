@@ -1,5 +1,7 @@
 import tensorflow as tf
 
+from .. import large_tensors
+
 from .eprop import EPropLearningRule
 
 
@@ -359,7 +361,7 @@ class NeuronLocalThreeFactorLearningRule(EPropLearningRule):
             (tf.constant(0, tf.int32), tf.constant(0, tf.int32), gradients),
             parallel_iterations=1,
         )
-        gradient = gradients.concat()
+        gradient = large_tensors.concat_array(gradients)
         if self.gradient_clip_norm is not None:
             gradient = tf.clip_by_norm(gradient, self.gradient_clip_norm)
         return tf.cast(gradient, surface.variable.dtype)
