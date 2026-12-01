@@ -88,6 +88,26 @@ def _prepared_poisson_admitted(cell, sequences):
     return entries * 8 <= PREPARED_POISSON_BUDGET_BYTES
 
 
+def _require_recording_fits(output_size, sequences_shape, time_major, packed):
+    """Raise before a Keras loop stacks a statically known recording beyond 2**31 elements.
+
+    Keras stacks one tensor per step, which TensorFlow's GPU concatenation cannot do
+    beyond that size. ``packed`` counts all outputs as the single per-step tensor the
+    compact unrolled loop concatenates them into.
+    """
+    sequences_shape = tf.TensorShape(sequences_shape)
+    length = sequences_shape[0 if time_major else 1]
+    batch = sequences_shape[1 if time_major else 0]
+    sizes = [
+        large_tensors._static_elements(tf.TensorShape([batch]).concatenate(shape))
+        for shape in tf.nest.flatten(output_size)
+    ]
+    if packed:
+        sizes = [None if None in sizes else sum(sizes)]
+    for size in sizes:
+        large_tensors.require_stackable(length, size, "The Keras RNN loop")
+
+
 def _prepare_cpu_poisson(cell, sequences, states, budget_bytes=PREPARED_POISSON_BUDGET_BYTES):
     internal = _internal_poisson_inputs(cell)
     with tf.device("/CPU:0"):
@@ -394,6 +414,11 @@ class ExplicitStateRNN(tf.keras.layers.RNN):
                 sequence = tf.nest.pack_sequence_as(self.cell.output_size, flat_sequence)
                 last = tf.nest.map_structure(lambda value: value[:, -1], sequence)
             elif hasattr(self, "inner_loop") and not compact_unroll:
+                if self.return_sequences:
+                    _require_recording_fits(
+                        self.cell.output_size, sequences.shape,
+                        getattr(self, "time_major", False), packed=False,
+                    )
                 last, sequence, states = self.inner_loop(
                     sequences, states, mask, training=training
                 )
@@ -414,16 +439,10 @@ class ExplicitStateRNN(tf.keras.layers.RNN):
                     return output, next_states
 
                 if self.return_sequences:
-                    # Keras stacks one tensor per step, which TensorFlow's GPU
-                    # concatenation cannot do beyond 2**31 elements.
-                    length = sequences.shape[0 if getattr(self, "time_major", False) else 1]
-                    batch = sequences.shape[1 if getattr(self, "time_major", False) else 0]
-                    for shape in tf.nest.flatten(self.cell.output_size):
-                        large_tensors.require_stackable(
-                            length,
-                            large_tensors._static_elements(tf.TensorShape([batch]).concatenate(shape)),
-                            "The Keras RNN loop",
-                        )
+                    _require_recording_fits(
+                        self.cell.output_size, sequences.shape,
+                        getattr(self, "time_major", False), packed=compact_unroll,
+                    )
                 last, sequence, states = tf.keras.backend.rnn(
                     step,
                     sequences,

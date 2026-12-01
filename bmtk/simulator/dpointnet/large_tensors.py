@@ -79,20 +79,34 @@ def time_segments(length, per_step_sizes):
     return [(start, min(length, start + step)) for start in range(0, length, step)]
 
 
+def _concat_op(values, axis):
+    """``tf.concat``; int32 parts join as float32 bit views on the device.
+
+    TensorFlow's int32 GPU concatenation keeps its data in host memory, which would
+    round-trip a large result (for example packed spike words) through the host.
+    """
+    dtype = values[0].dtype
+    if dtype == tf.int32:
+        return tf.bitcast(tf.concat([tf.bitcast(value, tf.float32) for value in values], axis), dtype)
+    return tf.concat(values, axis)
+
+
 def concat(values, axis=0):
     """``tf.concat`` that never joins more than ``MAX_INPUTS`` tensors into a large result."""
     values = list(values)
     if len(values) == 1:
         return values[0]
     sizes = [_static_elements(value.shape) for value in values]
-    if len(values) <= MAX_INPUTS or (None not in sizes and sum(sizes) <= MAX_ELEMENTS):
+    if None not in sizes and sum(sizes) <= MAX_ELEMENTS:
+        return tf.concat(values, axis)
+    if None in sizes and len(values) <= MAX_INPUTS:
         return tf.concat(values, axis)
     while len(values) > MAX_INPUTS:
         values = [
-            tf.concat(group, axis) if len(group) > 1 else group[0]
+            _concat_op(group, axis) if len(group) > 1 else group[0]
             for group in (values[i:i + MAX_INPUTS] for i in range(0, len(values), MAX_INPUTS))
         ]
-    return tf.concat(values, axis)
+    return _concat_op(values, axis)
 
 
 def _chunk_bounds(count, per_item):

@@ -38,6 +38,32 @@ def test_concat_matches_tf_concat_in_bounded_groups(small_limits, monkeypatch, a
     np.testing.assert_array_equal(result.numpy(), original(values, axis).numpy())
 
 
+def test_large_int32_joins_use_exact_float32_bit_views(small_limits, monkeypatch):
+    # int32 values whose bits are float32 NaNs, infinities, negative zero and denormals.
+    special = np.array([0x7FC00001, 0x7F800000, -0x80000000, -1, 1, 0x00000001, 0x7FFFFFFF], np.int64)
+    values = [tf.constant(np.roll(special, shift).astype(np.int32).reshape(1, 7)) for shift in range(5)]
+    joined = []
+    original = tf.concat
+    monkeypatch.setattr(tf, "concat", lambda parts, axis: joined.append(parts[0].dtype) or original(parts, axis))
+    result = large_tensors.concat(values)
+    assert result.dtype == tf.int32 and set(joined) == {tf.float32}
+    np.testing.assert_array_equal(result.numpy(), np.concatenate([value.numpy() for value in values]))
+
+
+def test_keras_recording_guard_counts_packed_outputs(small_limits):
+    from bmtk.simulator.dpointnet.cell_models.state_rnn import _require_recording_fits
+
+    # Spikes (5 values) and a scalar penalty per step, as GLIF3Cell.output_size reports them,
+    # fit separately for 2 steps but not packed together.
+    output_size = (tf.TensorShape([5]), tf.TensorShape([]))
+    _require_recording_fits(output_size, (1, 2, 3), time_major=False, packed=False)
+    with pytest.raises(ValueError, match="Keras RNN loop would stack 12 elements"):
+        _require_recording_fits(output_size, (1, 2, 3), time_major=False, packed=True)
+    with pytest.raises(ValueError, match="would stack 12 elements"):
+        _require_recording_fits((4,), (3, 1, 2), time_major=True, packed=False)
+    _require_recording_fits((4,), (None, 3, 2), time_major=False, packed=True)
+
+
 def test_concat_keeps_one_op_when_the_result_fits():
     values = [tf.ones([2, 2]) for _ in range(20)]
     assert large_tensors.concat(values).shape == (40, 2)
