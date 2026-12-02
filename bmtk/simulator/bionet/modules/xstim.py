@@ -26,6 +26,7 @@ class XStimMod(SimulatorMod):
         self._local_gids = []
         self._fih = None
         self._resistance = resistance
+        self._xstim_col = XStimCollector()
 
     # def __set_extracellular_mechanism(self):
     #     for gid in self._local_gids:
@@ -40,6 +41,7 @@ class XStimMod(SimulatorMod):
 
         self._electrode = StimXElectrode(self._positions_file, self._waveform, self._mesh_files_dir, sim.dt)
         for gid in self._local_gids:
+            self._xstim_col.add_gid(gid)
             # cell = sim.net.get_local_cell(gid)
             cell = sim.net.get_cell_gid(gid)
             cell.setup_xstim(self._set_nrn_mechanisms)
@@ -52,6 +54,7 @@ class XStimMod(SimulatorMod):
                 cell.set_ptr2e_extracellular()
 
         self._fih = sim.h.FInitializeHandler(0, set_pointers)
+        
 
     def step(self, sim, tstep):
         for gid in self._local_gids:
@@ -60,7 +63,38 @@ class XStimMod(SimulatorMod):
             # than if using just tstep.
             self._electrode.calculate_waveforms(tstep+1)
             vext_vec = self._electrode.get_vext(gid)
-            cell.set_e_extracellular(vext_vec)
+            self._xstim_col.add_vext(gid, vext_vec, cell)
+
+
+class XStimCollector:
+    _instance = None
+    _nxstims = 0
+
+    def __new__(cls, *args, **kwargs):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._initialized = False
+        cls._nxstims += 1
+        return cls._instance
+
+    def __init__(self):
+        if not self._initialized:
+            self._initialized = True
+            self._curr_tstep = -1
+            self._vext_vecs = {}
+
+    def add_gid(self, gid):
+        self._vext_vecs[gid] = []
+
+    def add_vext(self, gid, vext_vec, cell):
+        if self._nxstims == 1:
+            cell.set_e_extracellular(h.Vector(vext_vec))
+        else:
+            self._vext_vecs[gid].append(vext_vec)
+            if len(self._vext_vecs[gid]) == self._nxstims:
+                vext_tot = np.sum([v for v in self._vext_vecs[gid]], axis=0)
+                cell.set_e_extracellular(h.Vector(vext_tot))
+                self._vext_vecs[gid] = []
 
 
 class StimXElectrode(object):
@@ -164,6 +198,6 @@ class StimXElectrode(object):
     def get_vext(self, gid):
         waveform_per_mesh = np.divide(self.waveform_amplitude, self.el_mesh_size)
         v_extracellular = np.dot(waveform_per_mesh, self.trans_X[gid]) * 1E6
-        vext_vec = h.Vector(v_extracellular)
-
-        return vext_vec
+        return v_extracellular
+        # vext_vec = h.Vector(v_extracellular)
+        # return vext_vec
