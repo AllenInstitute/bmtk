@@ -56,3 +56,68 @@ def currents(spikes, row_ptr, targets, weights, basis, neurons):
         return result, gradient
 
     return project(spikes, weights)
+
+
+def training_available():
+    """The loaded library has the compact training reverse (rebuilt after it was added)."""
+    return available() and hasattr(_OPS, "compact_training_reverse")
+
+
+def training_currents(spikes, row_ptr, targets, weights, basis, neurons):
+    """Recurrent currents of the compact layout for the direct recorded adjoint (no tape VJP)."""
+    if _OPS is None:
+        raise RuntimeError(status())
+    return _OPS.compact_inference_currents(spikes, row_ptr, targets, weights, basis, n_neurons=neurons)
+
+
+def training_reverse(spikes, row_ptr, targets, weights, basis, current_grad, scale, accumulator, neurons):
+    """``(spike_grad, accumulator)`` of one step on the compact layout.
+
+    ``spike_grad[b, row] = scale * sum_e w_e * sum_r basis[type_e, r] * current_grad[b * n + target_e, r]``
+    for every delayed-source row (silent rows included); ``accumulator`` (FP32, edge order of
+    ``targets``) adds ``sum_b spikes[b, row] * (...)`` on rows with a positive spike.
+    """
+    if not training_available():
+        raise RuntimeError("compact training reverse operator is not built: " + status())
+    return _OPS.compact_training_reverse(
+        spikes, row_ptr, targets, weights, basis, current_grad, scale, accumulator, n_neurons=neurons)
+
+
+def _handle(variable):
+    handle = getattr(variable, "handle", None)
+    if handle is None:
+        handle = variable.value.handle  # Keras 3 variable
+    return handle
+
+
+def resource_training_available():
+    return training_available() and hasattr(_OPS, "compact_training_reverse_resource")
+
+
+def training_currents_resource(spikes, row_ptr, targets, weights, basis, neurons, n_edges):
+    """Compact forward reading the FP32 master ``weights`` variable through its handle."""
+    return _OPS.compact_training_currents_resource(
+        spikes, row_ptr, targets, _handle(weights), basis, n_neurons=neurons, n_edges=n_edges)
+
+
+def training_reverse_resource(spikes, row_ptr, targets, weights, basis, current_grad, scale, accumulator,
+                              neurons, n_edges):
+    """Source credit of one reverse step; adds the weight gradient into ``accumulator`` in place.
+
+    ``accumulator=None`` returns the credit only (the master is still read through its handle).
+    """
+    return _OPS.compact_training_reverse_resource(
+        spikes, row_ptr, targets, _handle(weights), basis, current_grad, scale,
+        _handle(weights if accumulator is None else accumulator),
+        n_neurons=neurons, n_edges=n_edges, accumulate=accumulator is not None)
+
+
+def resource_zero(variable, n_edges):
+    """Set ``variable`` to ``n_edges`` FP32 zeros in place (allocated once at that size)."""
+    return _OPS.compact_resource_zero(_handle(variable), n_edges=n_edges)
+
+
+def resource_scatter_add(variable, rows, values, n_edges):
+    """``variable[rows] += values`` in place."""
+    return _OPS.compact_resource_scatter_add(
+        _handle(variable), tf.cast(rows, tf.int64), tf.cast(values, tf.float32), n_edges=n_edges)

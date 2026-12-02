@@ -708,7 +708,9 @@ class RNN:
                 )
             if (
                 issubclass(self.cell_cls, GLIF3Cell)
-                and (cell_params.get("use_combined_current_sweep") is True or combined_auto)
+                and (cell_params.get("use_combined_current_sweep") is True or combined_auto
+                     # Compact training keeps canonical endpoint indices in host memory too.
+                     or cell_params.get("recurrent_layout") == "compact")
                 and tf.executing_eagerly()
                 and not tf.distribute.has_strategy()
             ):

@@ -43,7 +43,7 @@ import numpy as np
 import tensorflow as tf
 from tensorflow.python.eager import record
 
-from . import large_tensors
+from . import compact_training, large_tensors
 from .acceleration import record_rollout_acceleration
 from .cell_models.glif3_cell import GLIF3Cell
 from .cell_models.state_rnn import (
@@ -179,12 +179,20 @@ def direct_records_supported(cell, forward_only=False):
     """
     if type(cell) is not GLIF3Cell and not direct_extension_declared(cell):
         return ("unmodified GLIF3Cell or a subclass declaring direct_extension",)
+    compact = bool(getattr(cell, "_compact_training", False))
+    if compact:
+        from .compact_training import compact_training_status
+
+        if compact_training_status() is not None:
+            return ("compact training operators (" + compact_training_status() + ")",)
     conditions = {
         "NEST hard forward": cell.dynamics_mode == "nest" and cell._hard_reset,
         "compute temporal gradients": cell.temporal_gradient_precision == "compute",
-        "native joint projection": cell._use_fused_cuda and cell._use_combined_current_sweep,
+        "native joint projection": cell._use_fused_cuda and (
+            cell._use_combined_current_sweep or compact
+        ),
         "CSR master weights": bool(cell._csr_master_weights),
-        "native recurrent accumulation": bool(cell.use_fused_recurrent_accumulation),
+        "native recurrent accumulation": bool(cell.use_fused_recurrent_accumulation) or compact,
         "native state/history": cell._use_fused_state and cell._use_fused_state_history,
         "native event VJP": bool(cell.use_fused_nest_event_vjp),
         "prepacked NEST coefficients": bool(cell._use_prepacked_nest_coefficients),
@@ -350,6 +358,8 @@ class DirectRecordedStep:
         unknown = set(exchanged) - set(cell.inputs)
         if unknown:
             raise ValueError(f"Exchanged inputs are not named inputs of the cell: {sorted(unknown)}")
+        self.compact = bool(getattr(cell, "_compact_training", False))
+        self.compact_gradients = {}
         self.penalty_mode = cell._voltage_penalty_mode
         self.sweep_options = dict(
             target_tile_size=cell.combined_current_target_tile_size,
@@ -459,11 +469,17 @@ class DirectRecordedStep:
         way; the in-place form saves the separate pack kernel and row copy.
         """
         history, v, r, asc, rise, psc, noise_step = state[:7]
-        currents = csr_spike_ops.combined_sweep_primal(
-            list(sources), [population["variable"] for population in self.populations],
-            [population["connectivity"] for population in self.populations],
-            self.basis, **self.sweep_options,
-        )
+        if self.compact:
+            currents = tf.add_n([
+                compact_training.currents(source, population["connectivity"], population["variable"], self.basis)
+                for source, population in zip(sources, self.populations)
+            ])
+        else:
+            currents = csr_spike_ops.combined_sweep_primal(
+                list(sources), [population["variable"] for population in self.populations],
+                [population["connectivity"] for population in self.populations],
+                self.basis, **self.sweep_options,
+            )
         currents = tf.reshape(currents, [self.batch, self.neurons * self.basis_count])
         if self.scales_currents:
             currents = currents * self.lr_scale
@@ -546,6 +562,33 @@ class DirectRecordedStep:
             currents_grad = currents_grad * self.lr_scale
         currents_grad = tf.reshape(currents_grad, [self.batch * self.neurons, self.basis_count])
         source_cotangents, new_accumulators = [], []
+        if self.compact:
+            # Weight gradients go into the runner's per-population FP32 variables in place
+            # (``compact_gradients``); the accumulator tensors are passed through unchanged.
+            for index, (population, source, credit, accumulator) in enumerate(zip(
+                self.populations, sources, source_credit, accumulators,
+            )):
+                if population["recurrent"] and not credit:
+                    raise ValueError("The recurrent population always receives source credit.")
+                gradient = self.compact_gradients.get(index) if accumulator is not None else None
+                if accumulator is not None and gradient is None:
+                    raise ValueError(f"No compact gradient variable for population {population['name']!r}.")
+                if not credit and gradient is None:
+                    source_cotangents.append(None)
+                    new_accumulators.append(accumulator)
+                    continue
+                scale = (
+                    self.recurrent_scale if population["recurrent"] or population["exchanged"]
+                    else tf.ones((), self.spike_dtype)
+                )
+                source_grad = compact_training.reverse(
+                    source, currents_grad, population["connectivity"], population["variable"],
+                    self.basis, scale, gradient,
+                )
+                source_cotangents.append(source_grad if credit else None)
+                new_accumulators.append(accumulator)
+            previous = (v_grad, asc_grad, rise_grad, psc_grad, old_history_grad)
+            return previous, tuple(source_cotangents), tuple(new_accumulators)
         for population, source, credit, accumulator in zip(
             self.populations, sources, source_credit, accumulators,
         ):
@@ -647,6 +690,18 @@ class DirectRecordedAdjointRunner:
                 f"recurrent delay ({int(cell.max_delay)} steps) must be smaller than chunk_size ({self.chunk_size})."
             )
         self._stores = {}
+        self.compact = bool(getattr(cell, "_compact_training", False))
+        # Compact layout: one FP32 weight-gradient variable per trainable population (recurrent
+        # first, then the named inputs), written in place by the reverse and by registered
+        # weight-loss addends ``(variable, add(gradient_variable))``; see add_weight_gradient.
+        self._compact_gradients = {}
+        self.weight_gradient_addends = []
+        if self.compact and not self.forward_only:
+            variables = [cell.recurrent_weight_values] + [net["input_weight_values"] for net in cell.inputs.values()]
+            for index, variable in enumerate(variables):
+                if variable.trainable:
+                    self._compact_gradients[index] = compact_training.new_gradient_variable(
+                        f"compact_weight_gradient_{index}")
         self.n_chunks = -(-self.sequence_length // self.chunk_size)
         self.remainder_size = self.sequence_length % self.chunk_size
         # Exact prior-ASC values are re-walked per chunk in two passes: coarse
@@ -1396,6 +1451,7 @@ class DirectRecordedAdjointRunner:
                 cell, batch, initial_state, exchanged=tuple(self.spike_exchanges),
                 graded=tuple(name for name in self.spike_exchanges if self._graded(name)),
             )
+            step.compact_gradients = self._compact_gradients
             neurons, delay, S, T = step.neurons, step.delay, step.spike_dtype, step.state_dtype
             record_rollout_acceleration(getattr(cell, "acceleration_report", None), {
                 "temporal_path": "direct_recorded_vjp",
@@ -1681,10 +1737,19 @@ class DirectRecordedAdjointRunner:
                     [step.unpack(last_words_at(tf.constant(length - 1 - k)))[0] for k in range(1, delay + 1)],
                     axis=1,
                 )
-            accumulators = tuple(
-                tf.zeros_like(population["variable"]) if keep else tf.zeros([0], tf.float32)
-                for population, keep in zip(populations, accumulate)
-            )
+            if step.compact:
+                # Placeholders only flag accumulation; the gradients live in the variables.
+                accumulators = tuple(tf.zeros([0], tf.float32) for _ in populations)
+                compact_reset = [
+                    compact_training.zero(gradient, populations[index]["connectivity"]["n_edges"])
+                    for index, gradient in step.compact_gradients.items()
+                ]
+            else:
+                compact_reset = []
+                accumulators = tuple(
+                    tf.zeros_like(population["variable"]) if keep else tf.zeros([0], tf.float32)
+                    for population, keep in zip(populations, accumulate)
+                )
             # Pending FP32 credit of exchanged frames x(time), ..., x(time - history). The
             # final input-history state holds x(L-1), ..., x(L-history): its cotangent seeds
             # the first frames (as the recurrent history cotangent seeds the carry), and
@@ -1702,11 +1767,14 @@ class DirectRecordedAdjointRunner:
                         seed = tf.zeros([batch, width * (history + 1)], tf.float32)
                 seeds.append(seed)
             pending = tuple(seeds)
-            _, carry, _, accumulators, _ = tf.while_loop(
-                lambda chunk_index, *_: chunk_index >= 0, reverse_chunk,
-                (tf.constant(self.n_chunks - 1), carry, window, accumulators, pending),
-                parallel_iterations=1,
-            )
+            with tf.control_dependencies(compact_reset):
+                _, carry, _, accumulators, _ = tf.while_loop(
+                    lambda chunk_index, *_: chunk_index >= 0, reverse_chunk,
+                    (tf.constant(self.n_chunks - 1), carry, window, accumulators, pending),
+                    parallel_iterations=1,
+                )
+            if step.compact:
+                accumulators = self._compact_weight_gradients(step, populations, accumulate, carry)
         grad_v, grad_asc, grad_rise, grad_psc, grad_history, history_credit = carry
         grad_history = grad_history + history_credit
         initial_gradients = [None] * len(initial_state)
@@ -1732,6 +1800,46 @@ class DirectRecordedAdjointRunner:
                 )
             variable_gradients.append(gradient)
         return tuple(initial_gradients), variable_gradients
+
+    def add_weight_gradient(self, variable, add):
+        """Register ``add(gradient_variable)``: in-place gradient of a weight loss on ``variable``.
+
+        Compact layout only. ``add`` runs after the reverse, before the gradient is read, and
+        must write ``d(loss_for_gradient) / d(variable)`` into the FP32 variable in place; the
+        loss must then contribute no tape gradient of its own (``tf.stop_gradient``).
+        """
+        if not self.compact:
+            raise ValueError("In-place weight-loss gradients require the compact training layout.")
+        if not any(self._same_variable(owner, variable) for owner in self._compact_variables()):
+            raise ValueError("In-place weight-loss gradients apply to a trainable compact master.")
+        self.weight_gradient_addends.append((variable, add))
+
+    @staticmethod
+    def _same_variable(owner, variable):
+        return owner is variable or getattr(owner, "value", None) is variable or getattr(variable, "value", None) is owner
+
+    def _compact_variables(self):
+        variables = [self.cell.recurrent_weight_values] + [
+            net["input_weight_values"] for net in self.cell.inputs.values()]
+        return [variables[index] for index in self._compact_gradients]
+
+    def _compact_weight_gradients(self, step, populations, accumulate, carry):
+        """Gradient tensors of the compact populations after the reverse and the weight-loss addends."""
+        with tf.control_dependencies(tf.nest.flatten(carry)):
+            added = []
+            for variable, add in self.weight_gradient_addends:
+                for index, gradient in step.compact_gradients.items():
+                    if self._same_variable(populations[index]["variable"], variable):
+                        added.append(add(gradient))
+        reads = []
+        with tf.control_dependencies([op for op in added if op is not None]):
+            for index, (population, keep) in enumerate(zip(populations, accumulate)):
+                if not keep:
+                    reads.append(tf.zeros([0], tf.float32))
+                    continue
+                gradient = step.compact_gradients[index]
+                reads.append(tf.ensure_shape(gradient.read_value(), population["variable"].shape))
+        return tuple(reads)
 
     # -- public ----------------------------------------------------------------------
 

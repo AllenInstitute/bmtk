@@ -159,7 +159,8 @@ def create_optimizer(optimizer, learning_rate, optimizer_params=None):
 
     factories = {
         'adam': (tf.keras.optimizers.Adam, {'epsilon': 1.0e-11}),
-        'chunked_adam': (ChunkedAdam, {'epsilon': 1.0e-11, 'update_chunk_size': ChunkedAdam.DEFAULT_CHUNK}),
+        'chunked_adam': (ChunkedAdam, {'epsilon': 1.0e-11, 'update_chunk_size': ChunkedAdam.DEFAULT_CHUNK,
+                                       'host_slots': False}),
         'exp_adam': (ExponentiatedAdam, {'epsilon': 1.0e-11, 'jit_compile': True}),
         'sgd': (tf.keras.optimizers.SGD, {'momentum': 0.0, 'nesterov': False}),
     }
@@ -213,11 +214,16 @@ class ChunkedAdam(tf.keras.optimizers.Adam):
     results and checkpoints equal plain Adam while live temporaries are bounded by
     ``update_chunk_size`` elements. Variables at most one chunk long, sparse
     gradients and other shapes use the plain Adam update.
+
+    With ``host_slots=True`` the momentum and velocity of every chunked variable
+    live in host memory: each chunk is gathered from the host, updated on the
+    variable's device with the same arithmetic and written back, so device memory
+    holds only the variable, its gradient and one chunk of slots.
     """
 
     DEFAULT_CHUNK = 1 << 23
 
-    def __init__(self, *args, update_chunk_size=DEFAULT_CHUNK, **kwargs):
+    def __init__(self, *args, update_chunk_size=DEFAULT_CHUNK, host_slots=False, **kwargs):
         if _keras_major_version() < 3:
             raise NotImplementedError('chunked_adam requires Keras 3.')
         super().__init__(*args, **kwargs)
@@ -226,11 +232,38 @@ class ChunkedAdam(tf.keras.optimizers.Adam):
         if self.amsgrad:
             raise ValueError('chunked_adam does not support amsgrad.')
         self.update_chunk_size = int(update_chunk_size)
+        if not isinstance(host_slots, bool):
+            raise ValueError('host_slots must be true or false.')
+        self.host_slots = host_slots
 
     def get_config(self):
         config = super().get_config()
         config['update_chunk_size'] = self.update_chunk_size
+        config['host_slots'] = self.host_slots
         return config
+
+    def _chunked_shape(self, shape):
+        return len(shape) == 1 and shape[0] is not None and shape[0] > self.update_chunk_size
+
+    def add_variable_from_reference(self, reference_variable, name=None, initializer="zeros"):
+        if self.host_slots and self._chunked_shape(reference_variable.shape):
+            # Bypass the backend's colocation with the (device) model variable and any
+            # distribution strategy's variable creator (MirroredStrategy places variables on
+            # its replica devices regardless of device scopes): a plain host variable.
+            from keras.src.optimizers.base_optimizer import BaseOptimizer
+            from tensorflow.python.ops import resource_variable_ops
+
+            def host_variable(next_creator, **kwargs):
+                del next_creator
+                for key in ("synchronization", "aggregation", "experimental_enable_variable_lifting"):
+                    kwargs.pop(key, None)
+                with tf.device('/CPU:0'):
+                    return resource_variable_ops.ResourceVariable(**kwargs)
+
+            with tf.variable_creator_scope(host_variable), tf.device('/CPU:0'):
+                return BaseOptimizer.add_variable_from_reference(
+                    self, reference_variable, name=name, initializer=initializer)
+        return super().add_variable_from_reference(reference_variable, name=name, initializer=initializer)
 
     def _chunks(self, gradient, variable):
         if isinstance(gradient, tf.IndexedSlices) or len(variable.shape) != 1:
@@ -250,7 +283,9 @@ class ChunkedAdam(tf.keras.optimizers.Adam):
         condition = getattr(constraint, 'condition', None)
         if type(constraint).__name__ != 'SignedConstraint' or condition is None:
             return None
-        condition = tf.convert_to_tensor(condition)
+        # Keep the eager condition (not a graph capture) so its device is known when slicing.
+        if not tf.is_tensor(condition):
+            condition = tf.convert_to_tensor(condition)
         return condition if condition.shape == variable.shape else None
 
     def update_step(self, gradient, variable, learning_rate):
@@ -280,25 +315,35 @@ class ChunkedAdam(tf.keras.optimizers.Adam):
         size = int(variable.shape[0])
         chunk = self.update_chunk_size
 
-        def read(target, positions):
-            return tf.raw_ops.ResourceGather(resource=target.handle, indices=positions, dtype=dtype)
+        def read(target, start, stop):
+            with tf.device(target.device):
+                positions = tf.range(start, stop, dtype=tf.int64)
+                return tf.raw_ops.ResourceGather(resource=target.handle, indices=positions, dtype=dtype)
+
+        def write(target, start, stop, value):
+            with tf.device(target.device):
+                return tf.raw_ops.ResourceStridedSliceAssign(
+                    ref=target.handle, begin=start[None], end=stop[None], strides=[1], value=value,
+                )
 
         def body(start):
             stop = tf.minimum(start + chunk, size)
-            positions = tf.range(start, stop, dtype=tf.int64)
-            g = gradient[start:stop]
-            m = read(momentum, positions)
-            v = read(velocity, positions)
-            w = read(weights, positions)
-            m = m + (g - m) * one_minus_beta_1
-            v = v + (tf.square(g) - v) * one_minus_beta_2
-            w = w - (m * alpha) / (tf.sqrt(v) + epsilon)
+            m = read(momentum, start, stop)
+            v = read(velocity, start, stop)
+            w = read(weights, start, stop)
             if condition is not None:
-                w = tf.where(condition[start:stop], tf.nn.relu(w), -tf.nn.relu(-w))
+                # Slice where the condition lives (a host condition is never copied whole).
+                with tf.device(getattr(condition, "device", None) or None):
+                    positive = condition[start:stop]
+            with tf.device(weights.device):
+                g = gradient[start:stop]
+                m = m + (g - m) * one_minus_beta_1
+                v = v + (tf.square(g) - v) * one_minus_beta_2
+                w = w - (m * alpha) / (tf.sqrt(v) + epsilon)
+                if condition is not None:
+                    w = tf.where(positive, tf.nn.relu(w), -tf.nn.relu(-w))
             for target, value in ((momentum, m), (velocity, v), (weights, w)):
-                tf.raw_ops.ResourceStridedSliceAssign(
-                    ref=target.handle, begin=start[None], end=stop[None], strides=[1], value=value,
-                )
+                write(target, start, stop, value)
             return (stop,)
 
         tf.while_loop(

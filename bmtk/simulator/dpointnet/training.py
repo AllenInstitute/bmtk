@@ -811,6 +811,19 @@ class TrainingEngine:
             return self.rnn._unpack_extractor_output(flat_output)
         return self.rnn.run_extractor(x, init_state)
 
+    def _streaming_validation(self):
+        """Validate through the streaming direct runner on the compact layout.
+
+        Billion-edge compact models cannot hold the dense extractor's full-sequence outputs;
+        the runner gives the same losses from streamed statistics and, like ``run_extractor``,
+        advances the noise seed once.
+        """
+        return (
+            getattr(getattr(self.rnn, "cell", None), "_compact_training", False)
+            and self.stream_spike_statistics and self.recorded_adjoint == "direct"
+            and self._extractor_forward is not None
+        )
+
     def _partition_validation_extractor(self, x, init_state):
         """Forward-only partitioned rollout for validation; the training noise stream is untouched."""
         if x.dtype == tf.bool:
@@ -1159,6 +1172,8 @@ class TrainingEngine:
             ),
             **statistics_options,
         )
+        if getattr(self._extractor_forward, "compact", False):
+            self._register_compact_weight_gradients()
         io.log_info(
             "Segmented exact BPTT enabled: "
             f"{self._extractor_forward.n_chunks} chunks, "
@@ -1166,6 +1181,24 @@ class TrainingEngine:
             f"pack_spike_checkpoints={self.pack_spike_checkpoints}"
             + (f", record_offload={self.record_offload}" if self.record_offload else "") + "."
         )
+
+    def _register_compact_weight_gradients(self):
+        """Weight losses of the compact layout add their gradients in place in the direct runner.
+
+        They write ``d(loss) / d(weights)`` unscaled into the runner's FP32 gradient variables,
+        which equals the tape's contribution for one replica without loss scaling.
+        """
+        if getattr(self.rnn, "data_parallel", None) is not None or self.rnn.strategy.num_replicas_in_sync != 1:
+            raise ValueError('recurrent_layout="compact" trains one replica.')
+        optimizer = getattr(self, "optimizer", None)
+        if optimizer is not None and getattr(optimizer, "inner_optimizer", None) is not None:
+            raise ValueError('recurrent_layout="compact" in-place weight gradients require FP32 '
+                             "training without a loss-scale optimizer.")
+        for parameter in self.parameters:
+            for loss in parameter.loss_functions.values():
+                register = getattr(loss, "register_compact_gradient", None)
+                if register is not None:
+                    register(self._extractor_forward)
 
     # Losses whose inputs are spike counts or the per-step voltage penalty, which a
     # neuron-partitioned run presents as a global view on every rank.
@@ -1790,11 +1823,13 @@ class TrainingEngine:
             all_losses = []
             for p, x, y in zip(self.parameters, xs, ys):
                 loss_vals[p.name] = {}
-                _out = (
-                    self._partition_validation_extractor(x, init_state)
-                    if getattr(self.rnn, "neuron_partition", None) is not None
-                    else self.rnn.run_extractor(x, init_state)
-                )
+                if getattr(self.rnn, "neuron_partition", None) is not None:
+                    _out = self._partition_validation_extractor(x, init_state)
+                elif self._streaming_validation():
+                    # Streamed statistics, as in training: no [batch, time, neurons] outputs.
+                    _out = self._run_extractor(x, init_state, (p,))
+                else:
+                    _out = self.rnn.run_extractor(x, init_state)
                 _spikes_out, _v_out = _out[0]
                 _model_state = _out[1:]
                 if self._record_mean_rate_metrics_enabled:

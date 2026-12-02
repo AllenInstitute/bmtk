@@ -108,3 +108,96 @@ def test_chunked_adam_config_round_trip_keeps_chunk_size():
     optimizer = ChunkedAdam(learning_rate=0.05, update_chunk_size=96)
     restored = ChunkedAdam.from_config(optimizer.get_config())
     assert restored.update_chunk_size == 96
+
+
+@pytest.mark.parametrize("constrained", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_chunked_adam_host_slots_match_device_slots(constrained, compiled):
+    """Host-resident slots of chunked variables give the same updates and slot values."""
+    results = []
+    for host_slots in (False, True):
+        variables, gradients = _setup(5, constrained)
+        optimizer = ChunkedAdam(learning_rate=0.05, epsilon=1e-7, update_chunk_size=128, host_slots=host_slots)
+
+        def step(grads):
+            optimizer.apply_gradients(zip(grads, variables))
+
+        step = tf.function(step) if compiled else step
+        for grads in gradients:
+            step([tf.constant(g) for g in grads])
+        slots = {v.name: (np.asarray(v.numpy()), v.value.device if hasattr(v, "value") else v.device)
+                 for v in optimizer.variables[1:]}
+        results.append(([v.numpy() for v in variables], slots))
+    (device, device_slots), (host, host_slots) = results
+    for a, b in zip(device, host):
+        np.testing.assert_array_equal(a, b)
+    assert device_slots.keys() == host_slots.keys()
+    for name, (value, placement) in host_slots.items():
+        np.testing.assert_array_equal(value, device_slots[name][0])
+        if "big" in name:
+            assert "CPU" in placement, (name, placement)
+
+
+def test_chunked_adam_host_slots_config_round_trip():
+    optimizer = create_optimizer("chunked_adam", 0.01, {"name": "chunked_adam", "host_slots": True})
+    assert optimizer.host_slots is True
+    assert ChunkedAdam.from_config(optimizer.get_config()).host_slots is True
+    with pytest.raises(ValueError, match="host_slots"):
+        ChunkedAdam(host_slots="yes")
+
+
+@pytest.mark.skipif(not tf.config.list_logical_devices("GPU"), reason="needs a GPU")
+def test_chunked_adam_host_condition_and_slots_stay_on_host():
+    """A host sign condition is sliced per chunk: device memory never holds it (or the slots) whole."""
+    n = 1 << 28
+    with tf.device("/CPU:0"):
+        positive = tf.constant(np.arange(n) % 3 != 0)
+    with tf.device("/GPU:0"):
+        variable = tf.keras.Variable(tf.where(positive, 1.0, -1.0), name="big")
+        variable.constraint = SignedConstraint(positive)
+        gradient = tf.fill([n], 0.5)
+    optimizer = ChunkedAdam(learning_rate=0.1, update_chunk_size=1 << 20, host_slots=True)
+    step = tf.function(lambda: optimizer.apply_gradients([(gradient, variable)]))
+    step()
+    tf.config.experimental.reset_memory_stats("GPU:0")
+    base = tf.config.experimental.get_memory_info("GPU:0")["current"]
+    step()
+    peak = tf.config.experimental.get_memory_info("GPU:0")["peak"]
+    assert peak - base < n // 2, (peak - base) / n
+    values = variable.numpy()
+    assert np.all(values[positive.numpy()] >= 0) and np.all(values[~positive.numpy()] <= 0)
+
+
+@pytest.mark.skipif(not tf.config.list_logical_devices("GPU"), reason="needs a GPU")
+def test_chunked_adam_host_slots_under_one_gpu_mirrored_strategy():
+    """BMTK builds models and optimizers inside a one-GPU MirroredStrategy, whose variable creator
+    ignores device scopes: host slots must still be host variables with unchanged updates."""
+    strategy = tf.distribute.MirroredStrategy(["/gpu:0"])
+    rng = np.random.default_rng(9)
+    initial = rng.normal(size=1003).astype(np.float32)
+    gradients = [tf.constant(rng.normal(size=1003).astype(np.float32) * 5) for _ in range(3)]
+
+    class Weights(tf.keras.layers.Layer):
+        def build(self):
+            self.w = self.add_weight(shape=(1003,), initializer=tf.keras.initializers.Constant(initial),
+                                     constraint=SignedConstraint(tf.constant(initial >= 0)))
+
+    results = []
+    for host_slots in (False, True):
+        with strategy.scope():
+            layer = Weights()
+            layer.build()
+            optimizer = ChunkedAdam(learning_rate=0.05, epsilon=1e-7, update_chunk_size=128, host_slots=host_slots)
+            optimizer.build([layer.w])
+        for gradient in gradients:
+            tf.function(lambda: strategy.run(lambda: optimizer.apply_gradients([(gradient, layer.w)])))()
+        slots = [v for v in optimizer.variables if tuple(v.shape) == (1003,)]
+        assert len(slots) == 2
+        devices = [getattr(v, "value", v).device for v in slots]
+        results.append((layer.w.numpy(), [v.numpy() for v in slots], devices))
+    (device_w, device_slots, device_places), (host_w, host_slots, host_places) = results
+    np.testing.assert_array_equal(device_w, host_w)
+    for a, b in zip(device_slots, host_slots):
+        np.testing.assert_array_equal(a, b)
+    assert all("GPU" in place for place in device_places), device_places
+    assert all("CPU" in place for place in host_places), host_places
