@@ -31,7 +31,8 @@ class CompactConnectivity(dict):
 
 def compact_training_status():
     """``None`` when compact training can run, else the reason it cannot."""
-    if not compact_inference_ops.resource_training_available():
+    if not (compact_inference_ops.resource_training_available()
+            and compact_inference_ops.resource_gather_available()):
         return "compact training operators unavailable (rebuild them): " + compact_inference_ops.status()
     return None
 
@@ -128,20 +129,20 @@ def reverse(spikes, current_grad, connectivity, weights, basis, scale, gradient=
 def host_values(variable, chunk=1 << 26):
     """The FP32 master as a host array, gathered in bounded chunks.
 
-    After sparse optimizer accesses a variable is copy-on-read: a dense ``.numpy()`` would first
-    copy the whole edge-sized buffer on the device.
+    Reads through the handle without making the variable copy-on-read (a dense read of a
+    copy-on-read variable - ``.numpy()``, or ``tf.custom_gradient``'s variable read - copies the
+    whole edge-sized buffer on the device).
     """
     if not tf.executing_eagerly():
         raise ValueError("Host reads of compact masters are an eager boundary.")
-    handle = compact_inference_ops._handle(variable)
     n = int(variable.shape[0])
     values = np.empty(n, np.float32)
     device = getattr(getattr(variable, "value", variable), "device", None)
     for start in range(0, n, chunk):
         stop = min(start + chunk, n)
         with tf.device(device):
-            values[start:stop] = tf.raw_ops.ResourceGather(
-                resource=handle, indices=tf.range(start, stop, dtype=tf.int64), dtype=tf.float32).numpy()
+            values[start:stop] = compact_inference_ops.resource_gather(
+                variable, tf.range(start, stop, dtype=tf.int64), n).numpy()
     return values
 
 

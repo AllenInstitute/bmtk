@@ -399,3 +399,71 @@ REGISTER_KERNEL_BUILDER(Name("CompactResourceZero").Device(DEVICE_GPU).HostMemor
     CompactResourceZeroGPU);
 REGISTER_KERNEL_BUILDER(Name("CompactResourceScatterAdd").Device(DEVICE_GPU).HostMemory("accumulator"),
     CompactResourceScatterAddGPU);
+
+
+namespace {
+__global__ void CompactGatherKernel(const float* source, const int64_t* indices, int64_t count, int64_t edges,
+                                    float* values) {
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t index = indices[i];
+    // Indices are produced by the caller's own tables; an invalid one reads as NaN, never out of bounds.
+    values[i] = (index >= 0 && index < edges) ? source[index] : __int_as_float(0x7fc00000);
+  }
+}
+}  // namespace
+
+class CompactResourceGatherGPU : public OpKernel {
+ public:
+  explicit CompactResourceGatherGPU(OpKernelConstruction* c) : OpKernel(c) {
+    OP_REQUIRES_OK(c, c->GetAttr("n_edges", &edges_));
+  }
+  void Compute(OpKernelContext* c) override {
+    const Tensor& indices = c->input(1);
+    core::RefCountPtr<Var> var;
+    OP_REQUIRES_OK(c, LookupCompactVariable(c, 0, edges_, &var));
+    tf_shared_lock lock(*var->mu());
+    Tensor* out;
+    OP_REQUIRES_OK(c, c->allocate_output(0, indices.shape(), &out));
+    const int64_t count = indices.NumElements();
+    if (count == 0) return;
+    auto device = c->eigen_device<GPUDevice>();
+    OP_REQUIRES_OK(c, GpuLaunchKernel(CompactGatherKernel, Blocks(count), 256, 0, device.stream(),
+        var->tensor()->flat<float>().data(), indices.flat<int64_t>().data(), count, edges_,
+        out->flat<float>().data()));
+  }
+ private:
+  int64_t edges_;
+};
+
+REGISTER_KERNEL_BUILDER(Name("CompactResourceGather").Device(DEVICE_GPU).HostMemory("variable"),
+    CompactResourceGatherGPU);
+
+
+class CompactResourceAssignSliceGPU : public OpKernel {
+ public:
+  explicit CompactResourceAssignSliceGPU(OpKernelConstruction* c) : OpKernel(c) {
+    OP_REQUIRES_OK(c, c->GetAttr("n_edges", &edges_));
+  }
+  void Compute(OpKernelContext* c) override {
+    const Tensor &start_tensor = c->input(1), &values = c->input(2);
+    OP_REQUIRES(c, start_tensor.dims() == 0 && values.dims() == 1,
+                errors::InvalidArgument("start must be a scalar and values a vector"));
+    const int64_t start = start_tensor.scalar<int64_t>()(), count = values.NumElements();
+    OP_REQUIRES(c, start >= 0 && start + count <= edges_, errors::InvalidArgument("Slice out of range"));
+    core::RefCountPtr<Var> var;
+    OP_REQUIRES_OK(c, LookupCompactVariable(c, 0, edges_, &var));
+    mutex_lock lock(*var->mu());
+    float* target = nullptr;
+    OP_REQUIRES_OK(c, ExclusiveBuffer(c, var.get(), &target));
+    if (count == 0) return;
+    OP_REQUIRES(c, cudaMemcpyAsync(target + start, values.flat<float>().data(), count * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, c->eigen_device<GPUDevice>().stream()) == cudaSuccess,
+                errors::Internal("Compact slice assignment failed."));
+  }
+ private:
+  int64_t edges_;
+};
+
+REGISTER_KERNEL_BUILDER(Name("CompactResourceAssignSlice").Device(DEVICE_GPU)
+    .HostMemory("variable").HostMemory("start"), CompactResourceAssignSliceGPU);

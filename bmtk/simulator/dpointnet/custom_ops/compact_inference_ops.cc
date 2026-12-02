@@ -467,3 +467,83 @@ REGISTER_KERNEL_BUILDER(Name("CompactTrainingReverseResource").Device(DEVICE_CPU
     .TypeConstraint<float>("T"), CompactTrainingReverseResourceCPU);
 REGISTER_KERNEL_BUILDER(Name("CompactResourceZero").Device(DEVICE_CPU), CompactResourceZeroCPU);
 REGISTER_KERNEL_BUILDER(Name("CompactResourceScatterAdd").Device(DEVICE_CPU), CompactResourceScatterAddCPU);
+
+
+// values[i] = variable[indices[i]] read through the handle, without switching the variable to
+// copy-on-read (ResourceGather does, after which every dense read copies the whole variable).
+REGISTER_OP("CompactResourceGather")
+    .Input("variable: resource")
+    .Input("indices: int64")
+    .Output("values: float")
+    .Attr("n_edges: int >= 0")
+    .SetIsStateful()
+    .SetShapeFn([](shape_inference::InferenceContext* c) {
+      c->set_output(0, c->input(1));
+      return absl::OkStatus();
+    });
+
+class CompactResourceGatherCPU : public OpKernel {
+ public:
+  explicit CompactResourceGatherCPU(OpKernelConstruction* c) : OpKernel(c) {
+    OP_REQUIRES_OK(c, c->GetAttr("n_edges", &edges_));
+  }
+  void Compute(OpKernelContext* c) override {
+    const Tensor& indices = c->input(1);
+    core::RefCountPtr<Var> var;
+    OP_REQUIRES_OK(c, compact_resource::Lookup(c, 0, edges_, &var));
+    tf_shared_lock lock(*var->mu());
+    auto source = var->tensor()->flat<float>();
+    Tensor* out;
+    OP_REQUIRES_OK(c, c->allocate_output(0, indices.shape(), &out));
+    auto index = indices.flat<int64_t>();
+    auto values = out->flat<float>();
+    for (int64_t i = 0; i < index.size(); ++i) {
+      OP_REQUIRES(c, index(i) >= 0 && index(i) < edges_, errors::InvalidArgument("Gather index out of range"));
+      values(i) = source(index(i));
+    }
+  }
+ private:
+  int64_t edges_;
+};
+
+REGISTER_KERNEL_BUILDER(Name("CompactResourceGather").Device(DEVICE_CPU), CompactResourceGatherCPU);
+
+
+// variable[start:start + n] = values through the handle, without switching the variable to
+// copy-on-read (ResourceStridedSliceAssign does). Copies first only if a tensor shares the buffer.
+REGISTER_OP("CompactResourceAssignSlice")
+    .Input("variable: resource")
+    .Input("start: int64")
+    .Input("values: float")
+    .Attr("n_edges: int >= 0")
+    .SetIsStateful()
+    .SetShapeFn(shape_inference::NoOutputs);
+
+class CompactResourceAssignSliceCPU : public OpKernel {
+ public:
+  explicit CompactResourceAssignSliceCPU(OpKernelConstruction* c) : OpKernel(c) {
+    OP_REQUIRES_OK(c, c->GetAttr("n_edges", &edges_));
+  }
+  void Compute(OpKernelContext* c) override {
+    const Tensor &start_tensor = c->input(1), &values = c->input(2);
+    OP_REQUIRES(c, start_tensor.dims() == 0 && values.dims() == 1,
+                errors::InvalidArgument("start must be a scalar and values a vector"));
+    const int64_t start = start_tensor.scalar<int64_t>()(), count = values.NumElements();
+    OP_REQUIRES(c, start >= 0 && start + count <= edges_, errors::InvalidArgument("Slice out of range"));
+    core::RefCountPtr<Var> var;
+    OP_REQUIRES_OK(c, compact_resource::Lookup(c, 0, edges_, &var));
+    mutex_lock lock(*var->mu());
+    Tensor* t = var->tensor();
+    if (!t->RefCountIsOne()) {
+      Tensor copy;
+      OP_REQUIRES_OK(c, c->allocate_temp(DT_FLOAT, t->shape(), &copy));
+      copy.flat<float>() = t->flat<float>();
+      *t = copy;
+    }
+    std::copy_n(values.flat<float>().data(), count, t->flat<float>().data() + start);
+  }
+ private:
+  int64_t edges_;
+};
+
+REGISTER_KERNEL_BUILDER(Name("CompactResourceAssignSlice").Device(DEVICE_CPU), CompactResourceAssignSliceCPU);

@@ -439,9 +439,8 @@ class EMDWeightRegularization(StreamingSpikeLoss):
 
     def _compact_groups(self, body, initial):
         """``tf.while_loop`` of ``body(group, rows, sorted_x, order, deviation, *state)`` over groups."""
-        from ..custom_ops.compact_inference_ops import _handle
+        from ..custom_ops.compact_inference_ops import resource_gather
 
-        weights_handle = _handle(self._weights)
         splits, n_groups = self._host_splits, self._n_groups
 
         def step(group, *state):
@@ -449,7 +448,7 @@ class EMDWeightRegularization(StreamingSpikeLoss):
                 start, stop = splits[group], splits[group + 1]
                 rows = self._group_order[start:stop]
                 initial_values = self._host_sorted_initial[start:stop]
-            x = tf.raw_ops.ResourceGather(resource=weights_handle, indices=rows, dtype=tf.float32)
+            x = resource_gather(self._weights, rows, self._n_edges)
             order = tf.math.top_k(-x, k=tf.cast(stop - start, tf.int32), sorted=True).indices
             deviation = tf.gather(x, order) - initial_values
             return (group + 1,) + tuple(body(group, rows, order, deviation, *state))

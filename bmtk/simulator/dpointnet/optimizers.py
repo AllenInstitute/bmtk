@@ -315,13 +315,27 @@ class ChunkedAdam(tf.keras.optimizers.Adam):
         size = int(variable.shape[0])
         chunk = self.update_chunk_size
 
+        # With host slots (the billion-edge layout) the device master is read without switching
+        # it to copy-on-read, after which every dense read would copy it whole.
+        copy_free = copy_free_write = None
+        if self.host_slots and dtype == tf.float32:
+            from .custom_ops import compact_inference_ops
+
+            if compact_inference_ops.resource_gather_available():
+                copy_free = compact_inference_ops.resource_gather
+                copy_free_write = compact_inference_ops.resource_assign_slice
+
         def read(target, start, stop):
             with tf.device(target.device):
                 positions = tf.range(start, stop, dtype=tf.int64)
+                if target is weights and copy_free is not None:
+                    return copy_free(target, positions, size)
                 return tf.raw_ops.ResourceGather(resource=target.handle, indices=positions, dtype=dtype)
 
         def write(target, start, stop, value):
             with tf.device(target.device):
+                if target is weights and copy_free_write is not None:
+                    return copy_free_write(target, start, value, size)
                 return tf.raw_ops.ResourceStridedSliceAssign(
                     ref=target.handle, begin=start[None], end=stop[None], strides=[1], value=value,
                 )

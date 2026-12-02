@@ -121,3 +121,21 @@ def resource_scatter_add(variable, rows, values, n_edges):
     """``variable[rows] += values`` in place."""
     return _OPS.compact_resource_scatter_add(
         _handle(variable), tf.cast(rows, tf.int64), tf.cast(values, tf.float32), n_edges=n_edges)
+
+
+def resource_gather_available():
+    return (_OPS is not None and hasattr(_OPS, "compact_resource_gather")
+            and hasattr(_OPS, "compact_resource_assign_slice"))
+
+
+def resource_gather(variable, indices, n_edges=None):
+    """``variable[indices]`` (FP32 vector) without switching the variable to copy-on-read."""
+    n_edges = int(variable.shape[0]) if n_edges is None else int(n_edges)
+    return _OPS.compact_resource_gather(_handle(variable), tf.cast(indices, tf.int64), n_edges=n_edges)
+
+
+def resource_assign_slice(variable, start, values, n_edges=None):
+    """``variable[start:start + len(values)] = values`` without switching it to copy-on-read."""
+    n_edges = int(variable.shape[0]) if n_edges is None else int(n_edges)
+    return _OPS.compact_resource_assign_slice(
+        _handle(variable), tf.cast(start, tf.int64), tf.cast(values, tf.float32), n_edges=n_edges)

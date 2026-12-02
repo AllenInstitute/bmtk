@@ -388,3 +388,34 @@ def test_compact_connectivity_tables_are_device_variables_built_without_device_c
     assert np.all(np.diff(indices[order, 1]) >= 0)
     packed = connectivity["targets"].numpy()
     np.testing.assert_array_equal(packed, (indices[order, 0] * 4 + syn_ids[order]).astype(np.uint32))
+
+
+@pytest.mark.skipif(not tf.config.list_logical_devices("GPU"), reason="needs a GPU")
+def test_copy_free_reads_keep_dense_reads_from_copying_the_master():
+    """ResourceGather makes a variable copy-on-read, so a later dense read (tf.custom_gradient reads
+    its variables) copies it whole; the compact gather, host reads and host-slot ChunkedAdam do not."""
+    from bmtk.simulator.dpointnet import compact_training
+    from bmtk.simulator.dpointnet.optimizers import ChunkedAdam
+
+    n = 1 << 28
+
+    def dense_read_extra(variable):
+        read = tf.function(lambda: variable.read_value()[:2] * 1.0)
+        read()
+        tf.config.experimental.reset_memory_stats("GPU:0")
+        base = tf.config.experimental.get_memory_info("GPU:0")["current"]
+        read()
+        return (tf.config.experimental.get_memory_info("GPU:0")["peak"] - base) / (n * 4)
+
+    with tf.device("/GPU:0"):
+        gathered = tf.Variable(tf.fill([n], 1.0))
+        tf.raw_ops.ResourceGather(resource=gathered.handle, indices=[0, 1], dtype=tf.float32)
+        assert dense_read_extra(gathered) > 0.9  # the hazard the copy-free reads avoid
+        del gathered
+        master = tf.keras.Variable(tf.fill([n], 1.0), name="big")
+        gradient = tf.fill([n], 0.5)
+    ops.resource_gather(master, [0, 5])
+    np.testing.assert_array_equal(compact_training.host_values(master, chunk=1 << 26)[:3], [1.0, 1.0, 1.0])
+    optimizer = ChunkedAdam(learning_rate=0.1, update_chunk_size=1 << 24, host_slots=True)
+    tf.function(lambda: optimizer.apply_gradients([(gradient, master)]))()
+    assert dense_read_extra(master.value) < 0.05
