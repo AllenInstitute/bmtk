@@ -1,7 +1,9 @@
+import warnings
+
 import numpy as np
 import pytest
 
-from bmtk.simulator.dpointnet._options import validate_bool_option
+from bmtk.simulator.dpointnet._options import validate_bool_option, warn_clipped_delays
 from bmtk.simulator.dpointnet.cell_models.glif3_cell import (
     _validate_direct_csr_gradient_option,
     _validate_fixed4_forward_option,
@@ -65,3 +67,18 @@ def test_strict_parser_accepts_only_python_booleans(value):
 def test_strict_parser_does_not_inherit_numpy_or_auto_normalization(value):
     with pytest.raises(ValueError, match="^test_flag must be true or false\\.$"):
         validate_bool_option(value, "test_flag")
+
+
+def test_clipped_delay_warning_counts_only_shortened_step_counts():
+    def steps(ms):
+        return np.ceil(np.asarray(ms) / 0.5)
+
+    delays = np.array([1.0, 2.0, 2.2, 3.0, 4.0])
+    with pytest.warns(RuntimeWarning, match=r"^max_delay=2\.1 ms shortens 2 of 5 recurrent .*longest 4 ms"):
+        assert warn_clipped_delays(delays, 2.1, 2.1, steps) == 2  # 2.2 ms keeps 5 steps
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for max_delay in (None, 0, -1):
+            assert warn_clipped_delays(delays, max_delay, 4.0, steps) == 0
+        assert warn_clipped_delays(delays, 4.0, 4.0, steps) == 0
+        assert warn_clipped_delays(delays, 9.0, 4.0, steps) == 0

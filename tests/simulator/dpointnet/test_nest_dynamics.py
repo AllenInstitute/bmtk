@@ -1,6 +1,7 @@
 import copy
 import gc
 import time
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
@@ -323,6 +324,7 @@ def make_cell(
     mode="nest",
     internal_noise=False,
     use_fused_cuda=False,
+    max_delay=None,
 ):
     from bmtk.simulator.dpointnet.cell_models.glif3_cell import GLIF3Cell
 
@@ -330,6 +332,8 @@ def make_cell(
     cell_options = {}
     if mode is not None:
         cell_options["dynamics_mode"] = mode
+    if max_delay is not None:
+        cell_options["max_delay"] = max_delay
     return GLIF3Cell(
         network,
         inputs,
@@ -426,6 +430,19 @@ def test_submillisecond_recurrent_delay_buffer_has_step_units():
     assert cell.max_delay == 8
     assert tuple(cell.recurrent_dense_shape) == (1, 8)
     assert cell.recurrent_indices.numpy()[0, 1] == 7
+
+
+@pytest.mark.parametrize("mode", ["nest", "legacy"])
+def test_max_delay_warns_only_when_it_shortens_the_recurrent_delay(mode):
+    with pytest.warns(RuntimeWarning, match=r"max_delay=1 ms shortens 1 of 1 recurrent"):
+        cell = make_cell(mode=mode, max_delay=1)
+    assert cell.max_delay == 1
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="max_delay=", category=RuntimeWarning)
+        for max_delay in (0, -1, 2, 5):
+            assert make_cell(mode=mode, max_delay=max_delay).max_delay == 2
+        # A 1.5-ms cap still allows 2 steps (NEST ceiling, legacy rounding): no delay changes.
+        assert make_cell(mode=mode, max_delay=1.5).max_delay == 2
 
 
 def test_refractory_quantization_uses_nest_ticks_then_ceiling():

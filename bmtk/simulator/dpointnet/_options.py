@@ -24,6 +24,31 @@ def normalize_sonata_compression(compression):
     )
 
 
+def warn_clipped_delays(delays, max_delay, limit, steps, edges="recurrent"):
+    """Warn when a positive ``max_delay`` shortens any synaptic delay; return the count.
+
+    ``limit`` is the resolved cap in ms and ``steps`` converts ms to the integer delay
+    steps actually simulated, so a cap that changes no step count stays silent.
+    """
+    if max_delay is None or max_delay <= 0:
+        return 0
+    delays = np.asarray(delays, dtype=np.float64)
+    over = delays[delays > limit]
+    if over.size == 0:
+        return 0
+    clipped = int(np.count_nonzero(np.asarray(steps(over)) > np.asarray(steps(limit))))
+    if clipped:
+        warnings.warn(
+            f"max_delay={max_delay:g} ms shortens {clipped} of {delays.size} {edges} synaptic "
+            f"delays (longest {over.max():g} ms) to {limit:g} ms. Set "
+            "rnn_cell_params.max_delay to at least the longest delay, or to null or 0 for "
+            "no cap, to keep the network's delays.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return clipped
+
+
 def resolve_renamed_option(
     name, value, legacy_name, legacy_value, default, transform=None, *, stacklevel=2
 ):
