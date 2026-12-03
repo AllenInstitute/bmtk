@@ -1,6 +1,7 @@
 import copy
 import gc
 import time
+import warnings
 from types import SimpleNamespace
 
 import numpy as np
@@ -274,7 +275,7 @@ def test_nest_state_availability_rejects_stale_library(monkeypatch):
         )
 
 
-def make_network_inputs(delay=1.0, internal_noise=False):
+def make_network_inputs(delay=1.0, internal_noise=False, recurrent_delay=2.0):
     nodes = {
         "C_m": np.array([100.0]),
         "g": np.array([10.0]),
@@ -293,7 +294,7 @@ def make_network_inputs(delay=1.0, internal_noise=False):
         "synapses": {
             "indices": np.array([[0, 0]], dtype=np.uint32),
             "weights": np.array([0.0]),
-            "delays": np.array([2.0]),
+            "delays": np.array([recurrent_delay]),
             "dense_shape": (1, 1),
             "syn_ids": np.array([0]),
             "dynamics_params": {"basis_weights": [[1.0]]},
@@ -323,13 +324,17 @@ def make_cell(
     mode="nest",
     internal_noise=False,
     use_fused_cuda=False,
+    max_delay=None,
+    recurrent_delay=2.0,
 ):
     from bmtk.simulator.dpointnet.cell_models.glif3_cell import GLIF3Cell
 
-    network, inputs = make_network_inputs(delay, internal_noise)
+    network, inputs = make_network_inputs(delay, internal_noise, recurrent_delay)
     cell_options = {}
     if mode is not None:
         cell_options["dynamics_mode"] = mode
+    if max_delay is not None:
+        cell_options["max_delay"] = max_delay
     return GLIF3Cell(
         network,
         inputs,
@@ -426,6 +431,30 @@ def test_submillisecond_recurrent_delay_buffer_has_step_units():
     assert cell.max_delay == 8
     assert tuple(cell.recurrent_dense_shape) == (1, 8)
     assert cell.recurrent_indices.numpy()[0, 1] == 7
+
+
+@pytest.mark.parametrize("mode", ["nest", "legacy"])
+def test_max_delay_warns_only_when_it_shortens_the_recurrent_delay(mode):
+    with pytest.warns(RuntimeWarning, match=r"max_delay=1 ms shortens 1 of 1 recurrent"):
+        cell = make_cell(mode=mode, max_delay=1)
+    assert cell.max_delay == 1
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="max_delay=", category=RuntimeWarning)
+        for max_delay in (0, -1, 2, 5):
+            assert make_cell(mode=mode, max_delay=max_delay).max_delay == 2
+        # A 1.5-ms cap still allows 2 steps (NEST ceiling, legacy rounding): no delay changes.
+        assert make_cell(mode=mode, max_delay=1.5).max_delay == 2
+
+
+def test_max_delay_warning_ignores_legacy_uncapped_millisecond_rounding():
+    # Legacy rounds the 2.4-ms limit to 2 ms with or without a cap: 2 steps either way.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="max_delay=", category=RuntimeWarning)
+        capped = make_cell(mode="legacy", dt=0.8, recurrent_delay=2.4, max_delay=5)
+        uncapped = make_cell(mode="legacy", dt=0.8, recurrent_delay=2.4, max_delay=0)
+    np.testing.assert_array_equal(capped.recurrent_indices.numpy(), uncapped.recurrent_indices.numpy())
+    with pytest.warns(RuntimeWarning, match=r"max_delay=1 ms shortens 1 of 1"):
+        make_cell(mode="legacy", dt=0.8, recurrent_delay=2.4, max_delay=1)
 
 
 def test_refractory_quantization_uses_nest_ticks_then_ceiling():

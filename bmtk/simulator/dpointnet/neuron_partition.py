@@ -20,6 +20,8 @@ import hashlib
 import numpy as np
 import tensorflow as tf
 
+from ._options import warn_clipped_delays
+from .cell_models.nest_dynamics import time_steps
 from .direct_recorded_adjoint import SpikeExchange
 from .io_tools import mpi_launch_size  # noqa: F401  (re-exported)
 
@@ -625,6 +627,11 @@ class PartitionContext:
                         np.max(partition_input["delays"], initial=dt))
         network_max = float(self.comm.allreduce(float(local_max), op=_mpi().MAX))
         limit = network_max if max_delay is None or max_delay <= 0 else min(network_max, max_delay)
+        # Local edges are checked by the cell; remote edges are clipped only here.
+        warn_clipped_delays(
+            partition_input["delays"], max_delay, limit, lambda ms: time_steps(ms, dt),
+            edges="remote recurrent",
+        )
         partition_input["delays"] = np.clip(partition_input["delays"], dt, limit)
         self.delay_limit_ms = limit
         inputs = {}

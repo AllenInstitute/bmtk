@@ -8,7 +8,7 @@ import numpy as np
 import pickle as pkl
 from pathlib import Path
 from types import SimpleNamespace
-from .._options import UNSET, resolve_renamed_option, validate_bool_option
+from .._options import UNSET, resolve_renamed_option, validate_bool_option, warn_clipped_delays
 from .nest_dynamics import (
     integration_coefficients,
     active_update,
@@ -1836,6 +1836,14 @@ class GLIF3Cell(tf.keras.layers.Layer):
                 else min(network_max_delay, max_delay)
             )
             self.max_delay = max(1, int(time_steps(self._delay_limit_ms, dt)))
+        warn_clipped_delays(
+            glif_network["synapses"]["delays"], max_delay, self._delay_limit_ms,
+            (lambda ms: time_steps(ms, dt)) if dynamics_mode == "nest"
+            else (lambda ms: np.round(np.asarray(ms) / dt)),
+            # Legacy rounds even the uncapped limit to whole milliseconds.
+            uncapped_limit=network_max_delay if dynamics_mode == "nest"
+            else int(np.round(network_max_delay)),
+        )
 
         # Gather the neuron parameters for every neuron
         t_ref_per_neuron = _node_params["t_ref"][self._node_type_ids]
