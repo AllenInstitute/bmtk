@@ -496,6 +496,7 @@ Next steps
 
    dpointnet_performance
    dpointnet_compact_inference
+   dpointnet_compact_training
    dpointnet_input_recovery
    dpointnet_pascal
 
