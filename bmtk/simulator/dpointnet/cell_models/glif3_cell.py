@@ -1840,6 +1840,9 @@ class GLIF3Cell(tf.keras.layers.Layer):
             glif_network["synapses"]["delays"], max_delay, self._delay_limit_ms,
             (lambda ms: time_steps(ms, dt)) if dynamics_mode == "nest"
             else (lambda ms: np.round(np.asarray(ms) / dt)),
+            # Legacy rounds even the uncapped limit to whole milliseconds.
+            uncapped_limit=network_max_delay if dynamics_mode == "nest"
+            else int(np.round(network_max_delay)),
         )
 
         # Gather the neuron parameters for every neuron

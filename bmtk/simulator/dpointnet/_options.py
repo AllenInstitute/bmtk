@@ -24,11 +24,13 @@ def normalize_sonata_compression(compression):
     )
 
 
-def warn_clipped_delays(delays, max_delay, limit, steps, edges="recurrent"):
+def warn_clipped_delays(delays, max_delay, limit, steps, edges="recurrent", uncapped_limit=np.inf):
     """Warn when a positive ``max_delay`` shortens any synaptic delay; return the count.
 
-    ``limit`` is the resolved cap in ms and ``steps`` converts ms to the integer delay
-    steps actually simulated, so a cap that changes no step count stays silent.
+    ``limit`` is the resolved cap in ms, ``uncapped_limit`` the limit the same model
+    would use without a cap, and ``steps`` converts ms to the integer delay steps
+    actually simulated. Only edges whose step count the cap itself reduces are
+    counted, so a cap that changes nothing beyond uncapped quantization stays silent.
     """
     if max_delay is None or max_delay <= 0:
         return 0
@@ -36,11 +38,14 @@ def warn_clipped_delays(delays, max_delay, limit, steps, edges="recurrent"):
     over = delays[delays > limit]
     if over.size == 0:
         return 0
-    clipped = int(np.count_nonzero(np.asarray(steps(over)) > np.asarray(steps(limit))))
+    capped = np.asarray(steps(np.full_like(over, limit)))
+    uncapped = np.asarray(steps(np.minimum(over, uncapped_limit)))
+    shortened = capped < uncapped
+    clipped = int(np.count_nonzero(shortened))
     if clipped:
         warnings.warn(
             f"max_delay={max_delay:g} ms shortens {clipped} of {delays.size} {edges} synaptic "
-            f"delays (longest {over.max():g} ms) to {limit:g} ms. Set "
+            f"delays (longest {over[shortened].max():g} ms) to {limit:g} ms. Set "
             "rnn_cell_params.max_delay to at least the longest delay, or to null or 0 for "
             "no cap, to keep the network's delays.",
             RuntimeWarning,

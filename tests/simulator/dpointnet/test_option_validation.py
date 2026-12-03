@@ -82,3 +82,7 @@ def test_clipped_delay_warning_counts_only_shortened_step_counts():
             assert warn_clipped_delays(delays, max_delay, 4.0, steps) == 0
         assert warn_clipped_delays(delays, 4.0, 4.0, steps) == 0
         assert warn_clipped_delays(delays, 9.0, 4.0, steps) == 0
+        # The cap matches the model's own uncapped limit, so it shortens nothing.
+        assert warn_clipped_delays(delays, 2.1, 2.1, steps, uncapped_limit=2.1) == 0
+    with pytest.warns(RuntimeWarning, match=r"shortens 2 of 5 .*longest 4 ms"):
+        assert warn_clipped_delays(delays, 2.1, 2.1, steps, uncapped_limit=3.0) == 2
