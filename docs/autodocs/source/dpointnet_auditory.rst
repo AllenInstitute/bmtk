@@ -142,8 +142,8 @@ defined auditory block for that population must agree on
 ``differentiable_projection``; disagreement, a conflicting population
 ``input_type`` override, or configuration after model build raises an error.
 Prefer referencing the same named input from training and inference when they
-share settings. The continuous projection disables automatic fused/joint-sweep
-acceleration for the whole model and is incompatible with
+share settings. The continuous projection prevents automatic joint current
+sweeps; other eligible native kernels can remain enabled. It is incompatible with
 ``use_csr_master_weights=True`` (also required by neuron partitioning).
 
 Runnable example
