@@ -109,6 +109,7 @@ def prepare(output, gradient=False, nodes=None, spectrogram=None, frequencies=No
         )
     }
     config["training"].update(n_epochs=1, steps_per_epoch=2, learning_rate=0.001)
+    config["training"]["callbacks"]["callbacks_dir"] = str(output / "callbacks")
     config["training"]["parameters"][0]["inputs"] = ["audio"]
     config["inference"]["inputs"] = ["audio"]
     # One excitatory target class; the reference file lists an unused inhibitory edge set.

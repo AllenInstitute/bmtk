@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import statistics
 import time
 
 import h5py
@@ -55,11 +56,13 @@ def main():
             dict(row, source_node_id=row["node_id"], node_id=i)
             for i, row in enumerate(rows)
         ]
+    t0 = time.perf_counter()
     config_path = prepare(out, **kwargs)
     raw = json.loads(config_path.read_text())
     raw["run"]["seq_len"] = a.steps
     raw["inputs"]["audio"]["window_starts"] = [a.start]
     config_path.write_text(json.dumps(raw, indent=2))
+    fixture_preparation_s = time.perf_counter() - t0
     t0 = time.perf_counter()
     config = dpointnet.Config.from_json(str(config_path))
     config.build_env()
@@ -72,9 +75,11 @@ def main():
     rates = mod.bank.rates(mod.spectrograms[0])
     rates.numpy()
     rate_s = time.perf_counter() - t0
+    t0 = time.perf_counter()
     rnn.build(training=True)
     state = rnn.cell.zero_state(2, tf.float32)
     variables = rnn.model.trainable_variables
+    model_build_s = time.perf_counter() - t0
 
     @tf.function
     def workload(batch):
@@ -147,6 +152,11 @@ def main():
             rtol=1e-6,
             atol=1e-6,
         )
+    reused = {
+        mode: statistics.median(t["total_s"] for t in trials if t["mode"] == mode)
+        for mode in ("runtime", "file")
+    }
+    common = fixture_preparation_s + preparation_s + rate_s + model_build_s + compile_s
     report = {
         "cwd": os.getcwd(),
         "bmtk": bmtk.__file__,
@@ -157,14 +167,22 @@ def main():
         "batch": 2,
         "window": [a.start, a.start + a.steps],
         "input_nodes": mod.bank.n_nodes,
+        "fixture_preparation_s": fixture_preparation_s,
         "module_preparation_s": preparation_s,
         "rate_evaluation_s": rate_s,
+        "model_build_s": model_build_s,
         "precompute_draw_s": sampling_s,
         "precompute_write_s": write_s,
         "compile_warmup_s": compile_s,
         "input_h5_bytes": sum(p.stat().st_size for p in paths),
         "cached_rates_bytes": rates.numpy().nbytes,
         "process_maxrss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "reused_warm_set_s": reused,
+        "fresh_prepared_set_accounted_s": {
+            "runtime": common + reused["runtime"],
+            "file": common + sampling_s + write_s + reused["file"],
+        },
+        "accounting_scope": "Sum of measured stages for one set of repeats; excludes process/import startup and WAV-to-spectrogram preparation, common to both routes. Reused times retain model and rates in memory. File preparation uses the same FFT rate engine to isolate draw storage/loading costs.",
         "trials": trials,
     }
     (out / "benchmark.json").write_text(json.dumps(report, indent=2))

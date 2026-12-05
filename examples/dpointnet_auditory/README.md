@@ -16,3 +16,5 @@ PYTHONPATH=. python examples/dpointnet_auditory/benchmark.py --output-dir /tmp/a
 ```
 
 Preparation and graph compilation are separated from repeated execution. The benchmark holds weights fixed and does not apply optimizer updates; its eight-cell downstream network is a software fixture. It reports no production STG speedup.
+
+The report sums measured stages for a fresh prepared stimulus set and reports warm reused-set times separately. WAV preparation and process/import startup are excluded. Both arms use the same rate engine, so the comparison isolates storing/loading draws. Add separately measured audio preparation when starting from a fresh waveform.
