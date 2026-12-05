@@ -488,6 +488,7 @@ Next steps
 
    dpointnet_alpha_basis
    dpointnet_lgn_pipeline
+   dpointnet_auditory
    dpointnet_recurrent_release
 
 .. toctree::

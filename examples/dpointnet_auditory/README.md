@@ -1,0 +1,18 @@
+Run from the repository root with TensorFlow and BMTK dependencies available:
+
+```bash
+PYTHONPATH=. python examples/dpointnet_auditory/run_auditory.py --output-dir /tmp/auditory
+PYTHONPATH=. python examples/dpointnet_auditory/run_auditory.py --output-dir /tmp/auditory-grad --gradient
+```
+
+This creates a complete JSON config, synthetic spectrogram, explicit filter bank and small SONATA network, then trains for two steps. The output report records the imported BMTK path. It contains no licensed speech or trained STG checkpoint. See `docs/autodocs/source/dpointnet_auditory.rst` for the data, window, sampling and gradient contracts.
+
+Benchmark identical realizations through input generation versus SONATA-file loading and the same GLIF forward/backward workload:
+
+```bash
+PYTHONPATH=. python examples/dpointnet_auditory/benchmark.py --output-dir /tmp/auditory-benchmark
+# Local, unbundled speech assets:
+PYTHONPATH=. python examples/dpointnet_auditory/benchmark.py --output-dir /tmp/auditory-speech-benchmark --spectrogram sentence.npz --filters filters.json --start 1000 --steps 300
+```
+
+Preparation and graph compilation are separated from repeated execution. The benchmark holds weights fixed and does not apply optimizer updates; its eight-cell downstream network is a software fixture. It reports no production STG speedup.
