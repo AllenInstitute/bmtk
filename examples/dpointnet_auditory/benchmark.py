@@ -160,7 +160,10 @@ def main():
     report = {
         "cwd": os.getcwd(),
         "bmtk": bmtk.__file__,
-        "scope": "Eight-cell synthetic GLIF downstream network; identical input realizations, fixed weights, forward/backward without optimizer updates.",
+        "scope": (
+            "Eight-cell synthetic GLIF downstream network; identical input realizations, "
+            "fixed weights, forward/backward without optimizer updates."
+        ),
         "spectrogram_source": str(a.spectrogram),
         "filters_source": str(a.filters),
         "repeats": a.repeats,
@@ -182,7 +185,12 @@ def main():
             "runtime": common + reused["runtime"],
             "file": common + sampling_s + write_s + reused["file"],
         },
-        "accounting_scope": "Sum of measured stages for one set of repeats; excludes process/import startup and WAV-to-spectrogram preparation, common to both routes. Reused times retain model and rates in memory. File preparation uses the same FFT rate engine to isolate draw storage/loading costs.",
+        "accounting_scope": (
+            "Sum of measured stages for one set of repeats; excludes process/import startup "
+            "and WAV-to-spectrogram preparation, common to both routes. Reused times retain "
+            "model and rates in memory. File preparation uses the same FFT rate engine "
+            "to isolate draw storage/loading costs."
+        ),
         "trials": trials,
     }
     (out / "benchmark.json").write_text(json.dumps(report, indent=2))

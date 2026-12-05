@@ -40,7 +40,8 @@ class AuditoryFilterBank:
     ``nodes`` is a sequence of parameter dictionaries in output-column order.
     The finite kernel horizon is explicit: offline FilterNet constructs kernels
     on the movie duration, so changing that horizon can change normalization.
-    FFT work is bounded by ``filter_batch_size`` rather than a dense full bank.
+    Eager FFT temporaries are chunked by ``filter_batch_size``. Graph tracing
+    embeds all dense chunks as constants; see the documented scale limits.
     """
 
     def __init__(
@@ -83,6 +84,30 @@ class AuditoryFilterBank:
         self.kernels = []
         spontaneous = []
         for node in nodes:
+            # This API accepts explicit numeric parameters, not legacy strings
+            # such as direction='up', psi='pi/2', or dynamics_params indirection.
+            node = dict(node)
+            try:
+                for key in (
+                    "y",
+                    "t_mod_freq",
+                    "sp_mod_freq",
+                    "sigma_f",
+                    "b_t",
+                    "order_t",
+                    "psi",
+                    "direction",
+                    "amplitude",
+                    "delay",
+                ):
+                    node[key] = float(node[key])
+                node["spont_fr"] = float(node.get("spont_fr", 2.0))
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(
+                    "Filter node_id={!r} requires explicit numeric wavelet "
+                    "parameters (psi in radians, direction -1/0/1); no "
+                    "dynamics_params fallback: {}".format(node.get("node_id"), error)
+                ) from error
             t, s = float(node["t_mod_freq"]), float(node["sp_mod_freq"])
             values = [t, s] + [
                 float(node[k])
@@ -256,6 +281,39 @@ class AuditoryGenerator(InputsGeneratorMod):
         **kwargs
     ):
         super().__init__(rnn, name, input_network, **kwargs)
+        if getattr(rnn, "_model_built", False):
+            raise ValueError(
+                "Configure auditory input {!r} before building the RNN.".format(name)
+            )
+        if not isinstance(differentiable_projection, bool):
+            raise ValueError("differentiable_projection must be a boolean.")
+        projection = "current" if differentiable_projection else "spikes"
+        previous = getattr(input_network, "_auditory_projection_request", None)
+        if previous is not None and previous[1] != projection:
+            raise ValueError(
+                "Auditory inputs {!r} and {!r} disagree on differentiable_projection "
+                "for population {!r}; the projection is population-wide.".format(
+                    previous[0], name, self.population_name
+                )
+            )
+        existing = input_network.options.get("input_type")
+        if existing is not None and existing != projection:
+            raise ValueError(
+                "Auditory input {!r} requests {!r} projection but population {!r} "
+                "already has input_type={!r}.".format(
+                    name, projection, self.population_name, existing
+                )
+            )
+        self.seed = seed if seed is not None else getattr(rnn, "default_seed", None)
+        if self.seed is None:
+            raise ValueError("Set an auditory seed or run.default_seed.")
+        if (
+            isinstance(self.seed, (bool, np.bool_))
+            or not isinstance(self.seed, (int, np.integer))
+            or self.seed < 0
+        ):
+            raise ValueError("Auditory seed must be a nonnegative integer.")
+        self.seed = int(self.seed)
         if not stimuli or isinstance(stimuli, str):
             raise ValueError("stimuli must be a nonempty list of NPZ paths.")
         self.spectrograms = []
@@ -299,10 +357,6 @@ class AuditoryGenerator(InputsGeneratorMod):
         )
         if self.bank.n_nodes != input_network.n_nodes:
             raise ValueError("Filter count does not match input population.")
-        self.seed = seed if seed is not None else getattr(rnn, "default_seed", None)
-        if self.seed is None:
-            raise ValueError("Set an auditory seed or run.default_seed.")
-        self.seed = int(self.seed)
         self.cache_rates, self.count_spikes = bool(cache_rates), bool(count_spikes)
         self.window_starts = [0] if window_starts is None else list(window_starts)
         if not self.window_starts or any(
@@ -314,9 +368,13 @@ class AuditoryGenerator(InputsGeneratorMod):
         self._rates = None
         # The existing continuous projection differentiates input amplitudes.
         # Ordinary spike projection intentionally omits that VJP.
-        self.input_network.options["input_type"] = (
-            "current" if differentiable_projection else "spikes"
-        )
+        # Register even the default choice so later modules cannot silently
+        # change an earlier module's projection. Only opt-in writes an override.
+        self.input_network.input_type = "spikes"
+        if previous is None:
+            self.input_network._auditory_projection_request = (name, projection)
+        if differentiable_projection:
+            self.input_network.options["input_type"] = "current"
 
     @staticmethod
     def module():

@@ -52,7 +52,9 @@ Merge the following into a complete DPointNet network config::
 
 Include ``audio`` in the selected inference or training input list, as with
 ``lgn_tf``. Paths follow the normal BMTK config manifest/current-directory
-rules. The example above is a fragment, not a complete network.
+rules. Prefer manifest paths such as ``$BASE_DIR/sentence.npz`` to bare relative
+paths, which depend on the working directory. The example above is a fragment,
+not a complete network.
 
 ``filters_file`` is an optional JSON list, with one dictionary per input node:
 ``node_id``, ``y``, ``t_mod_freq``, ``sp_mod_freq``, ``sigma_f``, ``b_t``,
@@ -63,6 +65,10 @@ columns are explicitly reordered to its TensorFlow ID map. This prevents a
 reordered node table from silently changing afferent connectivity. The separate
 file also permits an explicitly recorded original bank when a network's stored
 node parameters do not describe its historical spikes.
+All parameters must be explicit numeric values: ``psi`` is in radians and
+``direction`` is -1, 0 or 1. Legacy strings such as ``"pi/2"`` or ``"up"`` and
+fallback lookup in ``dynamics_params`` are not supported. Missing or nonnumeric
+fields produce a validation error identifying the filter.
 
 Temporal and stochastic contract
 --------------------------------
@@ -87,8 +93,11 @@ Temporal and stochastic contract
   fallback Poisson implementation. Those streams are not bitwise identical;
   occupancy also differs from the historical low-rate approximation ``rate*dt``.
 * Seeds are independent of global NumPy/TensorFlow RNG state, and keyed by
-  configured seed, stimulus-list index and repeat. A new dataset iterator
+  configured nonnegative integer seed, stimulus-list index and repeat. A new dataset iterator
   restarts at repeat zero. Changing stimulus-list order changes the stream.
+  Modules with the same seed and stimulus order share draws; use different seeds
+  for held-out noise. A training-engine retry that rebuilds iterators also
+  restarts at repeat zero and can replay earlier draws.
 * Every repeat samples a whole stimulus before window extraction. Overlapping
   windows therefore share identical spikes. ``window_starts`` uses frame
   indices; all windows must fit, otherwise construction fails. There is no
@@ -101,10 +110,12 @@ Temporal and stochastic contract
   adjacent windows as though that implicitly preserves model history.
 
 Gradients and scientific interpretation
---------------------------------------
+---------------------------------------
 
 ``AuditoryFilterBank.rates(active_spectrogram)`` recomputes from the active tensor
-inside ``GradientTape`` and works in ``tf.function``. This provides exact
+inside ``GradientTape``. Small-bank ``tf.function`` execution is tested; full-bank
+compilation is unvalidated and has large constant-memory costs (see below).
+This provides exact
 piecewise derivatives of fixed linear filtering and rectification (away from
 ReLU kinks). It never consults the dataset's cached rates. A dataset fetched
 through ``from_generator`` is not a differentiable path to its stored NPZ.
@@ -125,6 +136,15 @@ Keep it off for ordinary reproduction. Downstream GLIF spike gradients are
 also surrogates. Finite differences should validate the deterministic rates,
 while actual forward interventions test downstream directional predictions.
 A connected gradient alone is not evidence that an edit improves a response.
+
+The projection applies to the **entire input population**. Every separately
+defined auditory block for that population must agree on
+``differentiable_projection``; disagreement, a conflicting population
+``input_type`` override, or configuration after model build raises an error.
+Prefer referencing the same named input from training and inference when they
+share settings. The continuous projection disables automatic fused/joint-sweep
+acceleration for the whole model and is incompatible with
+``use_csr_master_weights=True`` (also required by neuron partitioning).
 
 Runnable example
 ----------------
@@ -156,6 +176,30 @@ alignment library is introduced as a BMTK dependency.
 
 Performance and limitations
 ---------------------------
+
+Use eager execution for large banks and restrict cached workloads to available
+memory. A measured 5,000-filter speech bank with 131 frequency channels and
+3,241 time frames used about 2.5 GB of host memory for sparse kernels and took
+87--100 s to construct on the validation workstation. Each separately defined
+input module builds its own bank. Referencing the same named module avoids
+duplicate construction.
+
+Every dense FFT chunk currently uses the longest kernel look-back (3,240 frames
+in that bank; median 391), and dense kernels/FFTs are rebuilt at every rate call.
+In ``tf.function`` all those chunks become constants: approximately 8.5 GB for
+this example, before FFT and gradient temporaries. Chunking limits eager
+temporaries, not total graph constants. Large-bank graph compilation has not
+been validated; use a small selected bank for compiled sensitivity experiments.
+Bucketing by look-back and reusable kernels are future optimization work.
+
+With ``cache_rates: true``, constructing the dataset computes all stimuli up
+front and retains rates on the evaluation device, including GPU memory.
+Float32 rates cost ``4 * frames * filters`` bytes per sentence (64.8 MB in the
+example). This is not a bounded or lazy corpus cache. A 499-sentence corpus of
+that size would require roughly 32 GB for rates alone; this extrapolation was
+not run. Use ``cache_rates: false`` or a small stimulus list when that does not
+fit. Disabling the cache trades memory for recomputation on every repeat; all
+input spectrograms and the sparse kernel bank still remain in host memory.
 
 Preparation, kernel construction, rate evaluation, sampling, file writing,
 file reading and downstream training have different costs. Cached-rate runtime
