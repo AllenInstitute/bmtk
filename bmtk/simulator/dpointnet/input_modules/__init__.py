@@ -2,6 +2,7 @@ from collections import defaultdict
 import pandas as pd
 
 from .inputs_base import InputsGeneratorMod
+from .auditory_generator import AuditoryGenerator
 from .delayed_cue_spikes import DelayedCueSpikes
 from .lgn_generator import LGNGenerator
 from .noisy_current import NoisyCurrent, PoissonSpikesInternal
@@ -75,3 +76,5 @@ InputModules().add_module(BernoulliSpikes, overwrite=False)
 InputModules().add_module(SpikesFilesGenerator, overwrite=False)
 InputModules().add_module(SpikesFunctionGenerator, overwrite=False)
 InputModules().add_module(DelayedCueSpikes, overwrite=False)
+
+InputModules().add_module(AuditoryGenerator, overwrite=False)
