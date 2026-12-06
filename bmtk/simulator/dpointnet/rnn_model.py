@@ -708,7 +708,9 @@ class RNN:
                 )
             if (
                 issubclass(self.cell_cls, GLIF3Cell)
-                and (cell_params.get("use_combined_current_sweep") is True or combined_auto)
+                and (cell_params.get("use_combined_current_sweep") is True or combined_auto
+                     # Compact training keeps canonical endpoint indices in host memory too.
+                     or cell_params.get("recurrent_layout") == "compact")
                 and tf.executing_eagerly()
                 and not tf.distribute.has_strategy()
             ):
@@ -722,6 +724,12 @@ class RNN:
             self._cell = self.cell_cls(network, inputs=inputs_dicts, **cell_params)
             if isinstance(self._cell, GLIF3Cell):
                 self.acceleration_report = self._cell.acceleration_report
+            if getattr(self._cell, "_compact_training", False) and isinstance(self._built_recurrent_net, dict):
+                # The edges now live in the compact layout and the network adaptor; the cached
+                # dict keeps its node fields (losses read those) without the edge arrays.
+                self._built_recurrent_net = {
+                    key: value for key, value in self._built_recurrent_net.items() if key != "synapses"}
+                network = None
             for loss in getattr(self, "_online_voltage_losses", ()):
                 loss.build(self._cell)
             self.zero_state, state_names = self._cell.zero_state(self.batch_size, self.dtype, with_names=True)

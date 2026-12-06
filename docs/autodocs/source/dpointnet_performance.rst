@@ -14,7 +14,10 @@ opt-in alternative. This is a workload-specific recommendation, not a
 runtime-default change or universal transport-performance ranking.
 
 For automatic memory-efficient execution of frozen inference-only configurations,
-see :doc:`dpointnet_compact_inference`. Training retains its standard layout.
+see :doc:`dpointnet_compact_inference`. Training retains its standard layout unless
+``rnn_cell_params.recurrent_layout`` is explicitly ``"compact"``
+(:doc:`dpointnet_compact_training`), which trains networks too large for the standard
+layout in one process on one GPU.
 
 Use automatic acceleration
 --------------------------

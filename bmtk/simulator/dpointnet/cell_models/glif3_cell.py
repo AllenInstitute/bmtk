@@ -830,8 +830,14 @@ class GLIF3Cell(tf.keras.layers.Layer):
         if self._csr_host_lifecycle:
             if not tf.executing_eagerly():
                 raise ValueError("Canonical export is a host boundary, not a live loss operation.")
+            if self._compact_training:
+                from ..compact_training import host_values
+
+                live = host_values(master)
+            else:
+                live = master.numpy()
             with tf.device("/CPU:0"):
-                return tf.convert_to_tensor(layout.host_to_canonical(master.numpy()))
+                return tf.convert_to_tensor(layout.host_to_canonical(live))
         return layout.to_canonical(master)
 
     def assign_canonical_weights(self, values, name="<recurrent>"):
@@ -1031,11 +1037,20 @@ class GLIF3Cell(tf.keras.layers.Layer):
 
     def _tracked_weight(self, initial_value, name, trainable, dtype, constraint=None):
         initial_value = np.asarray(initial_value)
+        initializer = tf.keras.initializers.Constant(initial_value)
+        if getattr(self, "_compact_training", False):
+            # Keras' Constant casts on the device and multiplies by ones: several edge-sized
+            # temporaries. Round once on the host (the same value) and copy it in from the host.
+            host_value = initial_value.astype(tf.as_dtype(dtype).as_numpy_dtype)
+
+            def initializer(shape, dtype=None):
+                with tf.device("/CPU:0"):
+                    return tf.constant(host_value)
         kwargs = {
             "name": name,
             "shape": initial_value.shape,
             "dtype": dtype,
-            "initializer": tf.keras.initializers.Constant(initial_value),
+            "initializer": initializer,
             "trainable": trainable,
             "constraint": constraint,
         }
@@ -1199,6 +1214,7 @@ class GLIF3Cell(tf.keras.layers.Layer):
         _host_index_variables=None,
         _performance_auto_context=None,
         _compact_recurrent=None,
+        recurrent_layout="standard",
     ):
         execution = {
             name: value for name, value in locals().items()
@@ -1212,6 +1228,12 @@ class GLIF3Cell(tf.keras.layers.Layer):
             and batch_size > 0 else None
         )
         self._compact_recurrent = _compact_recurrent
+        if recurrent_layout not in ("standard", "compact"):
+            raise ValueError('recurrent_layout must be "standard" or "compact".')
+        self._compact_training = recurrent_layout == "compact"
+        if self._compact_training:
+            # Compact projections carry no tape gradient; other routes would drop the weight credit.
+            self.direct_route_gradients_only = True
         validate_bool_option(_canonical_gradient_boundary, "_canonical_gradient_boundary")
         from .nest_dynamics import resolve_hard_reset_options
 
@@ -1304,6 +1326,13 @@ class GLIF3Cell(tf.keras.layers.Layer):
                     self.acceleration_report["selected"][name] = False
                     self.acceleration_report["reasons"][name] = (
                         "compact frozen inference connectivity replaces the standard recurrent route")
+        if self._compact_training:
+            self._resolve_compact_training_options(
+                execution, requested_execution, _compact_recurrent=_compact_recurrent,
+                dynamics_mode=dynamics_mode, train_recurrent_per_type=train_recurrent_per_type,
+                temporal_gradient_precision=temporal_gradient_precision,
+                canonical_gradient_boundary=_canonical_gradient_boundary,
+            )
         for name in ("use_csr_master_weights", "use_uint8_synapse_types", "use_adaptive_routing"):
             validate_bool_option(execution.get(name, False), name)
         self._csr_master_weights = execution.get("use_csr_master_weights", False)
@@ -1354,7 +1383,7 @@ class GLIF3Cell(tf.keras.layers.Layer):
                     "use_csr_master_weights=True requires " + ", ".join(unsupported)
                     + "; set use_csr_master_weights=False to keep canonical-order masters."
                 )
-            if use_fused_cuda and not use_combined_current_sweep:
+            if use_fused_cuda and not use_combined_current_sweep and not self._compact_training:
                 raise ValueError(
                     "use_csr_master_weights=True with native CUDA requires the combined current "
                     "sweep (use_combined_current_sweep); set use_csr_master_weights=False."
@@ -1696,6 +1725,11 @@ class GLIF3Cell(tf.keras.layers.Layer):
         self._use_fused_cuda = fused_available and (
             use_fused_cuda is True or use_fused_cuda == "auto"
         )
+        if self._compact_training and not self._use_fused_cuda:
+            raise RuntimeError(
+                'recurrent_layout="compact" requires the native DPointNet state operators: '
+                + (fused_dtype_error or cuda_op_status())
+            )
         if self._use_combined_current_sweep and not self._use_fused_cuda:
             raise ValueError("Combined current sweep requires fused CUDA currents.")
         if self._use_fused_current_accumulation and not self._use_fused_cuda:
@@ -2099,7 +2133,9 @@ class GLIF3Cell(tf.keras.layers.Layer):
             self.recurrent_dense_shape = dense_shape[0], self.max_delay * dense_shape[1]
 
             # Define the Tensorflow variables
-            if _host_index_variables is not None and not self._use_combined_current_sweep:
+            if _host_index_variables is not None and not (
+                self._use_combined_current_sweep or self._compact_training
+            ):
                 raise ValueError("Prepared host index variables require the explicit combined sweep.")
             if not self._csr_host_lifecycle:
                 self.recurrent_indices = _canonical_index_variable(
@@ -2108,7 +2144,14 @@ class GLIF3Cell(tf.keras.layers.Layer):
                 )
             self._recurrent_projection_basis_reference = self.synaptic_basis_weights
             self._unshared_recurrent_fused_connectivity = None
-            if self._use_fused_cuda:
+            if self._compact_training:
+                from ..compact_training import build_compact_connectivity
+                self.recurrent_fused_connectivity = build_compact_connectivity(
+                    indices, syn_ids, self.recurrent_dense_shape[1], self._n_neurons,
+                    self.synaptic_basis_weights.shape[0],
+                )
+                self.pre_ind_table = None
+            elif self._use_fused_cuda:
                 self.recurrent_fused_connectivity = build_csr_connectivity(
                     indices,
                     syn_ids,
@@ -2165,7 +2208,9 @@ class GLIF3Cell(tf.keras.layers.Layer):
                             None if _host_index_variables is None else _host_index_variables["recurrent"],
                         )
                     canonical_checkpoint(self.recurrent_indices, layout, verify_unchanged=True)
-            recurrent_weight_positive = tf.constant(weights >= 0, dtype=tf.bool)
+            # The compact layout keeps the per-edge sign condition in host memory.
+            with tf.device("/CPU:0") if self._compact_training else nullcontext():
+                recurrent_weight_positive = tf.constant(weights >= 0, dtype=tf.bool)
             if use_fused_recurrent_accumulation and (
                 not self._use_fused_cuda
                 or self._n_syn_basis != 4
@@ -2334,12 +2379,23 @@ class GLIF3Cell(tf.keras.layers.Layer):
             ).astype(np.float32)
             input_trainable = input_options.get("trainable", False)
             if self._csr_master_weights:
+                if input_type == "current" and self._compact_training:
+                    raise ValueError(
+                        f'recurrent_layout="compact" requires spike or count inputs; input {input_name!r} '
+                        "uses the continuous current projection (input_type=\"current\"). Use "
+                        "recurrent_layout=\"standard\" with use_csr_master_weights=False for current inputs.")
                 if input_type == "current":
                     raise ValueError("use_csr_master_weights=True requires spike or count inputs; set use_csr_master_weights=False for current inputs.")
                 from ..csr_master import CsrMasterLayout, canonical_checkpoint
                 from ..custom_ops.master_projection import cpu_connectivity
-                input_props["master_connectivity"] = (
-                    build_csr_connectivity(
+                if self._compact_training:
+                    from ..compact_training import build_compact_connectivity
+                    input_props["master_connectivity"] = build_compact_connectivity(
+                        input_indices, input_syn_ids, input_dense_shape[1], self._n_neurons,
+                        self.synaptic_basis_weights.shape[0],
+                    )
+                elif self._use_fused_cuda:
+                    input_props["master_connectivity"] = build_csr_connectivity(
                         input_indices, input_syn_ids, input_dense_shape[1],
                         self._n_neurons, self.synaptic_basis_weights.shape[0],
                         build_compact_pairs=(
@@ -2351,11 +2407,12 @@ class GLIF3Cell(tf.keras.layers.Layer):
                         host_lifecycle=self._csr_host_lifecycle,
                         uint8_types=self._uint8_synapse_types,
                         build_scalar_target_types=self._use_scalar_input_projection,
-                    ) if self._use_fused_cuda else cpu_connectivity(
+                    )
+                else:
+                    input_props["master_connectivity"] = cpu_connectivity(
                         input_indices, input_syn_ids, input_dense_shape[1], self._n_neurons,
                         host_lifecycle=self._csr_host_lifecycle,
                     )
-                )
                 input_props["master_layout"] = CsrMasterLayout(
                     input_props["master_connectivity"],
                     host_lifecycle=self._csr_host_lifecycle,
@@ -2372,7 +2429,8 @@ class GLIF3Cell(tf.keras.layers.Layer):
                             None if _host_index_variables is None else _host_index_variables["inputs"][input_name],
                         )
                     canonical_checkpoint(input_props["input_indices"], layout, verify_unchanged=True)
-            input_weight_positive = tf.constant(input_weights >= 0, dtype=tf.bool)
+            with tf.device("/CPU:0") if self._compact_training else nullcontext():
+                input_weight_positive = tf.constant(input_weights >= 0, dtype=tf.bool)
 
             input_props["input_weight_values"] = self._tracked_weight(
                 input_weights * input_options.get("weight_scale", 1.0) / lr_scale,
@@ -2715,6 +2773,55 @@ class GLIF3Cell(tf.keras.layers.Layer):
                 io.log_warning(message)
         io.log_info(f"DPointNet final cell acceleration (not kernel-execution proof): {self.acceleration_report}")
 
+    def _resolve_compact_training_options(
+        self, execution, requested, *, _compact_recurrent, dynamics_mode, train_recurrent_per_type,
+        temporal_gradient_precision, canonical_gradient_boundary,
+    ):
+        """Settle the resolved options for ``recurrent_layout="compact"`` (in place).
+
+        The compact layout replaces every standard-CSR projection route for the recurrent
+        population and all named inputs: their automatic selections are switched off with a
+        report reason and explicit requests raise. FP32 masters in (compact) row order with
+        the host lifecycle are required; neuron-state options keep their resolution.
+        """
+        from ..compact_inference import RECURRENT_OPTIONS
+        from ..compact_training import compact_training_status
+
+        unsupported = {
+            "frozen compact inference connectivity": _compact_recurrent is not None,
+            'dynamics_mode="nest"': dynamics_mode != "nest",
+            "individually trainable recurrent weights (train_recurrent_per_type=False)":
+                bool(train_recurrent_per_type),
+            'temporal_gradient_precision="compute"': temporal_gradient_precision != "compute",
+            "FP32 master variables": tf.as_dtype(self.variable_dtype) != tf.float32,
+            "FP32 compute": tf.as_dtype(self.compute_dtype) != tf.float32,
+        }
+        failed = [name for name, bad in unsupported.items() if bad]
+        if failed:
+            raise ValueError('recurrent_layout="compact" requires ' + "; ".join(failed) + ".")
+        status = compact_training_status()
+        if status is not None:
+            raise RuntimeError('recurrent_layout="compact": ' + status)
+        if requested.get("use_csr_master_weights") is False:
+            raise ValueError('recurrent_layout="compact" keeps FP32 masters in row order; '
+                             "use_csr_master_weights=False is incompatible.")
+        reason = "compact training connectivity replaces the standard CSR projection routes"
+        for name in RECURRENT_OPTIONS:
+            if name == "use_csr_master_weights":
+                continue
+            if requested.get(name) not in (None, False, "auto"):
+                raise ValueError(f'{name}={requested[name]!r} is incompatible with recurrent_layout="compact".')
+            execution[name] = False
+            if self.acceleration_report is not None:
+                self.acceleration_report["selected"][name] = False
+                self.acceleration_report["reasons"][name] = reason
+        execution["use_csr_master_weights"] = True
+        if self.acceleration_report is not None:
+            self.acceleration_report["selected"]["use_csr_master_weights"] = True
+            self.acceleration_report["reasons"]["use_csr_master_weights"] = (
+                "compact training keeps FP32 masters in compact row order")
+            self.acceleration_report["recurrent_layout"] = "compact"
+
     def _initialize_compact_recurrent(self, host):
         if host.neurons != self._n_neurons or host.delay_steps != self.max_delay:
             raise ValueError("Compact connectivity differs from the cell's neuron/delay layout.")
@@ -2941,15 +3048,18 @@ class GLIF3Cell(tf.keras.layers.Layer):
         io.log_info(f"DPointNet recurrent backward row schedule: {self.recurrent_row_schedule}")
 
     def close_fused_cuda(self):
+        from ..compact_training import is_compact
+
+        # Compact layouts hold only ordinary variables (and Keras may track them as plain dicts).
         connectivity = getattr(self, "recurrent_fused_connectivity", None)
-        if connectivity is not None:
+        if connectivity is not None and not is_compact(connectivity):
             connectivity.close()
         connectivity = getattr(self, "_unshared_recurrent_fused_connectivity", None)
         if connectivity is not None:
             connectivity.close()
         for input_net in self.inputs.values():
             connectivity = input_net.get("fused_connectivity")
-            if connectivity is not None:
+            if connectivity is not None and not is_compact(connectivity):
                 connectivity.close()
 
     def _recurrent_projection_connectivity(self, alternate_basis=False):
@@ -2981,6 +3091,15 @@ class GLIF3Cell(tf.keras.layers.Layer):
     def calculate_i_rec_with_custom_grad(
         self, rec_z_buf, projection_values=None, recurrent_weight_carrier=None, vjp_only=False
     ):
+        if self._compact_training:
+            if projection_values is not None or recurrent_weight_carrier is not None or vjp_only:
+                raise ValueError(
+                    'recurrent_layout="compact" trains only through the direct recorded adjoint.')
+            from ..compact_training import currents
+            return tf.stop_gradient(currents(
+                rec_z_buf, self.recurrent_fused_connectivity, self.recurrent_weight_values,
+                _rollout_constant(self, "synaptic_basis_weights"),
+            ))
         if getattr(self, "_compact_recurrent", None) is not None:
             if projection_values is not None or recurrent_weight_carrier is not None:
                 raise ValueError("Compact inference does not support recurrent adjoints.")
@@ -3133,6 +3252,16 @@ class GLIF3Cell(tf.keras.layers.Layer):
     def calculate_input_current_from_spikes(
         self, x_t, input_net, initial_currents=None, projection_values=None, vjp_only=False
     ):
+        if self._compact_training:
+            if projection_values is not None or vjp_only:
+                raise ValueError(
+                    'recurrent_layout="compact" trains only through the direct recorded adjoint.')
+            from ..compact_training import currents
+            result = tf.stop_gradient(currents(
+                tf.cast(x_t, self.compute_dtype), input_net["fused_connectivity"],
+                input_net["input_weight_values"], _rollout_constant(self, "synaptic_basis_weights"),
+            ))
+            return result if initial_currents is None else initial_currents + result
         basis, weight = (
             (_rollout_constant(self, "synaptic_basis_weights"),
              (input_net["input_weight_values"] if self._csr_master_weights else

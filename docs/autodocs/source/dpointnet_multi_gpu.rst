@@ -586,6 +586,9 @@ edges (for example a whole mouse cortex):
   Keras Adam with the same arithmetic, slots and checkpoints, applied to large
   one-dimensional weights in chunks (sign constraints included), so it does not
   allocate several full-size temporaries per weight vector (Keras 3 only).
+  ``"host_slots": true`` keeps the momentum and velocity of those weights in host
+  memory (each chunk is updated on the device and written back; values are
+  unchanged). Host slots support one replica.
 * ``EMDWeightRegularization`` accepts ``"group_by": {"target": [...],
   "source": [...], "edge": [...]}``: connection groups from target and source
   node attributes (node-types or node columns) and edge-types columns, for

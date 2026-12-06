@@ -93,6 +93,120 @@ class ModelWeights:
     def to_sonata(self, output_dir='.', single_file=False, overwrite=False, compression='gzip'):
         """Export edges with gzip, lzf, no compression, or a gzip level (1-9)."""
         compression = normalize_sonata_compression(compression)
+        if getattr(self.cell, '_compact_training', False):
+            return self._to_sonata_streamed(output_dir, overwrite, compression)
+        return self._to_sonata_dataframe(output_dir, overwrite, compression)
+
+    def _physical_weights(self, netname):
+        """Physical canonical ``syn_weight`` of one network (as :meth:`to_dataframe` computes it)."""
+        netweights = self._network_weights[netname]
+        if not self.deep_copy and getattr(self.cell, '_csr_master_weights', False):
+            netweights = self.cell.canonical_weight_values(netname)
+        if netname == '<recurrent>':
+            export_factor = self.cell._recurrent_export_factor
+        else:
+            export_factor = self.cell.inputs[netname]['export_factor']
+        if getattr(self.cell, '_csr_host_lifecycle', False):
+            layout = (
+                self.cell.recurrent_master_layout if netname == '<recurrent>'
+                else self.cell.inputs[netname]['master_layout']
+            )
+            export_factor = layout.host_to_canonical(export_factor)
+        netweights_np = netweights.numpy() if hasattr(netweights, 'numpy') else netweights
+        return np.asarray(netweights_np, dtype=np.float32) * export_factor
+
+    @staticmethod
+    def _tf_lookup(populations):
+        """``(node_id_by_tf_id, population_code_by_tf_id, population_names)`` of node populations."""
+        from .id_maps import TFIDMap
+
+        table = TFIDMap().tf2bmtk_id_map(populations=populations)
+        tf_ids = np.asarray(table['tf_ids'] if 'tf_ids' in table else table.index, dtype=np.int64)
+        names, codes = np.unique(np.asarray(table['population'], dtype=object).astype(str), return_inverse=True)
+        node_ids = np.full(int(tf_ids.max(initial=-1)) + 1, -1, dtype=np.int64)
+        pop_codes = np.full(node_ids.size, -1, dtype=np.int64)
+        node_ids[tf_ids] = np.asarray(table['node_id'], dtype=np.int64)
+        pop_codes[tf_ids] = codes.reshape(-1)
+        return node_ids, pop_codes, [str(name) for name in names]
+
+    def _to_sonata_streamed(self, output_dir, overwrite, compression, chunk=1 << 26):
+        """The :meth:`_to_sonata_dataframe` files, written in bounded chunks of edges.
+
+        Billion-edge networks cannot hold the per-edge DataFrame (object population columns and
+        a groupby copy); rows, groups, datasets and dtypes are the same.
+        """
+        for netname in self._networks:
+            physical = self._physical_weights(netname)
+            adaptor = self.rnn.get_network(netname)
+            source_tf = np.asarray(adaptor.source_tf_ids)
+            target_tf = np.asarray(adaptor.target_tf_ids)
+            edge_types = np.asarray(adaptor._edge_type_ids)
+            order = adaptor.canonical_edge_order
+            n_edges = physical.size
+            if not (source_tf.size == target_tf.size == edge_types.size == n_edges):
+                raise ValueError(f'Edge tables of {netname!r} do not match its weights.')
+            source_nodes, source_pops, source_names = self._tf_lookup(adaptor._source_populations)
+            target_nodes, target_pops, target_names = self._tf_lookup(adaptor._target_populations)
+
+            def rows(start):
+                stop = min(start + chunk, n_edges)
+                return np.arange(start, stop) if order is None else np.asarray(order[start:stop])
+
+            def pair_codes(index):
+                return source_pops[source_tf[index]] * len(target_names) + target_pops[target_tf[index]]
+
+            counts = np.zeros(len(source_names) * len(target_names), dtype=np.int64)
+            for start in range(0, n_edges, chunk):
+                counts += np.bincount(pair_codes(rows(start)), minlength=counts.size)
+            writers = {}
+            for code in np.flatnonzero(counts):
+                src_pop, trg_pop = source_names[code // len(target_names)], target_names[code % len(target_names)]
+                h5_path = Path(output_dir) / f'{src_pop}_{trg_pop}_edges.h5'
+                h5_path.parent.mkdir(exist_ok=True, parents=True)
+                grp_name = f'/edges/{src_pop}_to_{trg_pop}'
+                h5_out = h5py.File(h5_path, 'a')
+                add_hdf5_magic(h5_out)
+                add_hdf5_version(h5_out)
+                if grp_name in h5_out:
+                    if overwrite:
+                        del h5_out[grp_name]
+                    else:
+                        h5_out.close()
+                        raise ValueError(f'SONATA file {h5_path} already exists with group {grp_name}. Please delete or set overwrite=True.')
+                group = h5_out.create_group(grp_name)
+                count = int(counts[code])
+                options = dict(compression=compression, chunks=(min(count, 1 << 20),) if count else None)
+                datasets = {
+                    'source_node_id': group.create_dataset('source_node_id', (count,), dtype=np.int64, **options),
+                    'target_node_id': group.create_dataset('target_node_id', (count,), dtype=np.int64, **options),
+                    'edge_type_id': group.create_dataset('edge_type_id', (count,), dtype=edge_types.dtype, **options),
+                    'edge_group_id': group.create_dataset('edge_group_id', (count,), dtype=int, **options),
+                    'edge_group_index': group.create_dataset('edge_group_index', (count,), dtype=int, **options),
+                    'syn_weight': group.create_dataset('0/syn_weight', (count,), dtype=physical.dtype, **options),
+                }
+                group['source_node_id'].attrs['node_population'] = src_pop
+                group['target_node_id'].attrs['node_population'] = trg_pop
+                writers[int(code)] = [h5_out, datasets, 0]
+            try:
+                for start in range(0, n_edges, chunk):
+                    index = rows(start)
+                    codes = pair_codes(index)
+                    for code, writer in writers.items():
+                        _, datasets, offset = writer
+                        selected = index if len(writers) == 1 else index[codes == code]
+                        end = offset + selected.size
+                        datasets['source_node_id'][offset:end] = source_nodes[source_tf[selected]]
+                        datasets['target_node_id'][offset:end] = target_nodes[target_tf[selected]]
+                        datasets['edge_type_id'][offset:end] = edge_types[selected]
+                        datasets['edge_group_id'][offset:end] = 0
+                        datasets['edge_group_index'][offset:end] = np.arange(offset, end)
+                        datasets['syn_weight'][offset:end] = physical[selected]
+                        writer[2] = end
+            finally:
+                for h5_out, _, _ in writers.values():
+                    h5_out.close()
+
+    def _to_sonata_dataframe(self, output_dir, overwrite, compression):
         weights_df = self.to_dataframe()
         for (trg_pop, src_pop), conns_df in weights_df.groupby(['target_population', 'source_population']):
             h5_path = Path(output_dir) / f'{src_pop}_{trg_pop}_edges.h5'

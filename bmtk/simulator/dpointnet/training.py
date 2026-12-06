@@ -791,8 +791,10 @@ class TrainingEngine:
                     start += parameter.batch_size
                 if start != x.shape[0]:
                     raise ValueError("Spike statistics batch groups do not match extractor inputs.")
+                addends = self._compact_weight_losses(groups)
                 result = self._extractor_forward(
-                    x, init_state, sampled_traces=tuple(traces)
+                    x, init_state, sampled_traces=tuple(traces),
+                    **({"weight_gradients": addends} if addends else {}),
                 )
                 counts, sequences = result.counts, result.sequences
                 partition = getattr(self.rnn, "neuron_partition", None)
@@ -810,6 +812,54 @@ class TrainingEngine:
             flat_output = self._extractor_forward(x, init_state)
             return self.rnn._unpack_extractor_output(flat_output)
         return self.rnn.run_extractor(x, init_state)
+
+    def _streaming_validation(self):
+        """Validate through the streaming direct runner on the compact layout.
+
+        Billion-edge compact models cannot hold the dense extractor's full-sequence outputs;
+        the runner gives the same losses from streamed statistics and, like ``run_extractor``,
+        advances the noise seed once.
+        """
+        return (
+            getattr(getattr(self.rnn, "cell", None), "_compact_training", False)
+            and self.stream_spike_statistics and self.recorded_adjoint == "direct"
+            and self._extractor_forward is not None
+        )
+
+    def _compact_weight_losses(self, parameters=None):
+        """In-place weight-loss addends of the evaluated groups, once per summed occurrence."""
+        if not getattr(getattr(self.rnn, "cell", None), "_compact_training", False):
+            return ()
+        addends = []
+        for parameter in self.parameters if parameters is None else parameters:
+            for loss in parameter.loss_functions.values():
+                compact = getattr(loss, "compact_weight_gradient", None)
+                addend = None if compact is None else compact()
+                if addend is not None:
+                    addends.append(addend)
+        return tuple(addends)
+
+    def _complete_compact_gradients(self, grads, parameters=None):
+        """Add weight-loss gradients when the objective never reached the rollout's reverse.
+
+        The direct runner adds the evaluated weight losses' gradients during its reverse. An
+        objective of weight losses alone has no tape path to the rollout, so its compact
+        masters would otherwise get ``None``.
+        """
+        addends = self._compact_weight_losses(parameters)
+        if not addends or self._extractor_forward is None:
+            return grads
+        variables = self.rnn.model.trainable_variables
+        same = self._extractor_forward._same_variable
+        owners = [i for i, variable in enumerate(variables) if any(same(variable, v) for v, _ in addends)]
+        grads = list(grads)
+        if any(grads[i] is not None for i in owners):
+            return grads
+        for variable, gradient in self._extractor_forward.weight_loss_gradients(addends):
+            for i in owners:
+                if same(variables[i], variable):
+                    grads[i] = gradient
+        return grads
 
     def _partition_validation_extractor(self, x, init_state):
         """Forward-only partitioned rollout for validation; the training noise stream is untouched."""
@@ -1159,6 +1209,8 @@ class TrainingEngine:
             ),
             **statistics_options,
         )
+        if getattr(self._extractor_forward, "compact", False):
+            self._register_compact_weight_gradients()
         io.log_info(
             "Segmented exact BPTT enabled: "
             f"{self._extractor_forward.n_chunks} chunks, "
@@ -1166,6 +1218,26 @@ class TrainingEngine:
             f"pack_spike_checkpoints={self.pack_spike_checkpoints}"
             + (f", record_offload={self.record_offload}" if self.record_offload else "") + "."
         )
+
+    def _register_compact_weight_gradients(self):
+        """Check the compact layout's in-place weight losses against the direct runner.
+
+        Each evaluation passes the addends of exactly the losses it sums to the runner (see
+        ``_compact_weight_losses``); they write ``d(loss) / d(weights)`` unscaled into the
+        runner's FP32 gradient variables, which equals the tape's contribution for one replica
+        without loss scaling.
+        """
+        if getattr(self.rnn, "data_parallel", None) is not None or self.rnn.strategy.num_replicas_in_sync != 1:
+            raise ValueError('recurrent_layout="compact" trains one replica.')
+        optimizer = getattr(self, "optimizer", None)
+        if optimizer is not None and getattr(optimizer, "inner_optimizer", None) is not None:
+            raise ValueError('recurrent_layout="compact" in-place weight gradients require FP32 '
+                             "training without a loss-scale optimizer.")
+        for parameter in self.parameters:
+            for loss in parameter.loss_functions.values():
+                register = getattr(loss, "register_compact_gradient", None)
+                if register is not None:
+                    register(self._extractor_forward)
 
     # Losses whose inputs are spike counts or the per-step voltage penalty, which a
     # neuron-partitioned run presents as a global view on every rank.
@@ -1429,6 +1501,7 @@ class TrainingEngine:
         # Backpropagation of the model (gradients computation and application)
         grad = tape.gradient(loss_for_grad, self.rnn.model.trainable_variables)
         grad = optimizers.unscale_gradients_for_optimizer(self.optimizer, grad)
+        grad = self._complete_compact_gradients(grad, self.parameters[:1])
         return loss_vals, grad, self._voltage_floor_rate_statistics(_spikes_out)
 
     @tf.function
@@ -1480,6 +1553,7 @@ class TrainingEngine:
 
         grads = tape.gradient(loss_for_grad, self.rnn.model.trainable_variables)
         grads = optimizers.unscale_gradients_for_optimizer(self.optimizer, grads)
+        grads = self._complete_compact_gradients(grads, (p,))
         if getattr(self.rnn, "_online_voltage_losses", ()):
             loss_vals["__voltage_floor_statistics"] = self._voltage_floor_rate_statistics(_spikes_out)
         return loss_vals, grads
@@ -1666,6 +1740,7 @@ class TrainingEngine:
         # Backpropagation of the model (gradients computation and application)
         grad = tape.gradient(loss_for_grad, self.rnn.model.trainable_variables)
         grad = optimizers.unscale_gradients_for_optimizer(self.optimizer, grad)
+        grad = self._complete_compact_gradients(grad)
         self._apply_gradients(grad, self._voltage_floor_rate_statistics(_spikes_out))
 
         total_metric = tf.reduce_mean(all_losses) / tf.cast(
@@ -1712,6 +1787,7 @@ class TrainingEngine:
 
             grad = tape.gradient(loss_for_grad, self.rnn.model.trainable_variables)
             grad = optimizers.unscale_gradients_for_optimizer(self.optimizer, grad)
+            grad = self._complete_compact_gradients(grad, (p,))
             self._apply_gradients(grad, self._voltage_floor_rate_statistics(_spikes_out))
             if parameter_index + 1 < self.n_parameters:
                 self.rnn.cell.refresh_recurrent_weight_shadow()
@@ -1790,11 +1866,13 @@ class TrainingEngine:
             all_losses = []
             for p, x, y in zip(self.parameters, xs, ys):
                 loss_vals[p.name] = {}
-                _out = (
-                    self._partition_validation_extractor(x, init_state)
-                    if getattr(self.rnn, "neuron_partition", None) is not None
-                    else self.rnn.run_extractor(x, init_state)
-                )
+                if getattr(self.rnn, "neuron_partition", None) is not None:
+                    _out = self._partition_validation_extractor(x, init_state)
+                elif self._streaming_validation():
+                    # Streamed statistics, as in training: no [batch, time, neurons] outputs.
+                    _out = self._run_extractor(x, init_state, (p,))
+                else:
+                    _out = self.rnn.run_extractor(x, init_state)
                 _spikes_out, _v_out = _out[0]
                 _model_state = _out[1:]
                 if self._record_mean_rate_metrics_enabled:
@@ -1833,7 +1911,10 @@ class TrainingEngine:
         elif training_approach == "parallel":
             x_concat = tf.concat(xs, axis=0)
             sigs = self.inputs_signature_factory.build(ys)
-            _out = self.rnn.run_extractor(x_concat, init_state)
+            if self._streaming_validation():
+                _out = self._run_extractor(x_concat, init_state)
+            else:
+                _out = self.rnn.run_extractor(x_concat, init_state)
             _spikes_out, _v_out = _out[0]
             _model_state = _out[1:]
 

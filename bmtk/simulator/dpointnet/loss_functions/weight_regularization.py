@@ -99,7 +99,7 @@ def attribute_group_keys(adaptor, group_by, edges):
     return keys
 
 
-def _connection_type_ids(network, data_dir=''):
+def _connection_type_ids(network, data_dir='', endpoints=None):
     """Per-synapse connection-type id, replicating other_v1_utils.connection_type_ids.
 
     A connection type is the (pre cell type, post cell type) pair. The returned array is
@@ -109,10 +109,13 @@ def _connection_type_ids(network, data_dir=''):
     cell_types = np.array([loss_utils.pop_name_to_cell_type(p) for p in pop_names])
     _, pop_ids_cells = np.unique(cell_types, return_inverse=True)
 
-    indices = np.asarray(network['synapses']['indices'])
-    n_nodes = network['n_nodes']
-    pre_cells = indices[:, 0]
-    post_cells = indices[:, 1] % n_nodes
+    if endpoints is None:
+        indices = np.asarray(network['synapses']['indices'])
+        pre_cells = indices[:, 0]
+        post_cells = indices[:, 1] % network['n_nodes']
+    else:
+        # (target, source) of each canonical edge, as the compact layout's network adaptor keeps them.
+        pre_cells, post_cells = (np.asarray(ids, dtype=np.int64) for ids in endpoints)
 
     pop_ids_synapses = pop_ids_cells[pre_cells] * 1000 + pop_ids_cells[post_cells]
     _, connection_type_ids = np.unique(pop_ids_synapses, return_inverse=True)
@@ -346,12 +349,24 @@ class EMDWeightRegularization(StreamingSpikeLoss):
         # Capture the initial weights directly from the cell variable. These are already in the
         # normalized (weights / voltage_scale) space the reference EMD uses, and guarantee the
         # loss is 0 at init regardless of any weight/lr scaling applied in the cell.
-        initial_value_np = self._weights.numpy().astype(np.float32).copy()
+        if getattr(rnn.cell, "_compact_training", False):
+            from ..compact_training import host_values
+
+            initial_value_np = host_values(self._weights)
+        else:
+            initial_value_np = self._weights.numpy().astype(np.float32).copy()
 
         if self._group_by is None:
-            group_ids = _connection_type_ids(self._network, data_dir=data_dir).astype(
-                np.int64, copy=False
-            )
+            arguments = {}
+            if "synapses" not in self._network and getattr(rnn, "_recurrent_networks", None):
+                # The compact layout drops the cached edge arrays once the cell is built.
+                from .grouped_rate_cdf import recurrent_network_adaptor
+
+                adaptor = recurrent_network_adaptor(rnn)
+                arguments["endpoints"] = (adaptor._target_tf_ids, adaptor._source_tf_ids)
+            group_ids = _connection_type_ids(
+                self._network, data_dir=data_dir, **arguments
+            ).astype(np.int64, copy=False)
         else:
             from .grouped_rate_cdf import recurrent_network_adaptor
 
@@ -382,6 +397,10 @@ class EMDWeightRegularization(StreamingSpikeLoss):
 
         self._n_groups = n_groups
         self.num_unique = tf.constant(n_groups, dtype=tf.int32)
+        self._compact = bool(getattr(rnn.cell, "_compact_training", False))
+        if self._compact:
+            self._init_compact(order_np, row_splits_np, sorted_initial_np, layout)
+            return
         self._group_order = (
             _CheckpointCompatibleGroupOrder(order_np, layout)
             if order_np.size <= np.iinfo(np.int32).max else tf.Variable(
@@ -402,6 +421,96 @@ class EMDWeightRegularization(StreamingSpikeLoss):
             int((end - start) * n_groups)
             for start, end in self._group_slices
         )
+
+    def _init_compact(self, live_rows, row_splits, sorted_initial, layout):
+        """Host tables of the compact layout's memory-bounded EMD.
+
+        The grouped live rows and the per-group sorted initial values stay in host memory; each
+        group is gathered, sorted and (for the gradient) scatter-added on the device in turn, so
+        device memory holds one group's temporaries instead of several edge-sized arrays. The
+        value and the per-edge derivative equal the default ``per_group`` EMD; the gradient is
+        written in place into the direct recorded adjoint's weight-gradient variable
+        (:meth:`compact_weight_gradient`), so the loss itself is not differentiated by the tape.
+        """
+        if self.sort_strategy != "per_group":
+            raise ValueError('The compact training layout supports sort_strategy="per_group".')
+        with tf.device("/CPU:0"):
+            self._group_order = tf.Variable(
+                np.asarray(live_rows, np.int64), trainable=False, name="emd_live_rows")
+            self._host_sorted_initial = tf.Variable(
+                np.asarray(sorted_initial, np.float32), trainable=False, name="emd_sorted_initial_values")
+            self._host_splits = tf.constant(np.asarray(row_splits, np.int64))
+        self._group_order._layout = layout
+        sizes = np.diff(np.asarray(row_splits, np.int64))
+        self._group_denominators = tf.constant(
+            (sizes * max(self._n_groups, 1)).astype(np.float32))
+        self._n_edges = int(self._weights.shape[0])
+        self._compact_registered = False
+
+    def _compact_groups(self, body, initial):
+        """``tf.while_loop`` of ``body(group, rows, sorted_x, order, deviation, *state)`` over groups."""
+        from ..custom_ops.compact_inference_ops import resource_gather
+
+        splits, n_groups = self._host_splits, self._n_groups
+
+        def step(group, *state):
+            with tf.device("/CPU:0"):
+                start, stop = splits[group], splits[group + 1]
+                rows = self._group_order[start:stop]
+                initial_values = self._host_sorted_initial[start:stop]
+            x = resource_gather(self._weights, rows, self._n_edges)
+            order = tf.math.top_k(-x, k=tf.cast(stop - start, tf.int32), sorted=True).indices
+            deviation = tf.gather(x, order) - initial_values
+            return (group + 1,) + tuple(body(group, rows, order, deviation, *state))
+
+        return tf.while_loop(
+            lambda group, *_: group < n_groups, step, (tf.constant(0, tf.int64),) + tuple(initial),
+            parallel_iterations=1,
+        )[1:]
+
+    def _compact_value(self):
+        if self._n_groups == 0:
+            return tf.constant(0.0, self._dtype)
+        total, = self._compact_groups(
+            lambda group, rows, order, deviation, total: (total + tf.reduce_mean(tf.abs(deviation)),),
+            (tf.constant(0.0, tf.float32),),
+        )
+        return tf.cast(tf.stop_gradient(total / self._n_groups), self._dtype) * self._cost
+
+    def compact_add_gradient(self, gradient):
+        """Add ``d(cost * EMD) / d(weights)`` into the FP32 ``gradient`` variable in place."""
+        from ..compact_training import scatter_add
+
+        if self._n_groups == 0:
+            return None
+        cost = tf.cast(self._cost, tf.float32)
+
+        def body(group, rows, order, deviation, marker):
+            derivative = tf.sign(deviation) * (cost / self._group_denominators[group])
+            done = scatter_add(gradient, tf.gather(rows, order), derivative, self._n_edges)
+            with tf.control_dependencies([done]):
+                return (marker + 1,)
+
+        return self._compact_groups(body, (tf.constant(0, tf.int64),))[0]
+
+    def compact_weight_gradient(self):
+        """``(variable, add)`` in-place gradient addend on the compact layout, else ``None``."""
+        if not getattr(self, "_compact", False):
+            return None
+        return self._weights, self.compact_add_gradient
+
+    def register_compact_gradient(self, runner):
+        """Check that the direct recorded adjoint ``runner`` can add this loss's gradient in place.
+
+        The training engine passes the addend to each runner call (or computes it alone) whose
+        objective includes this loss.
+        """
+        addend = self.compact_weight_gradient()
+        if addend is None:
+            return False
+        runner.check_weight_gradients((addend,))
+        self._compact_registered = True
+        return True
 
     def _partitioned_emd(self, rnn, partition, data_dir):
         """The exact grouped EMD over the rank-split recurrent masters (see neuron_partition)."""
@@ -478,6 +587,12 @@ class EMDWeightRegularization(StreamingSpikeLoss):
         # trainable recurrent weights so gradients flow back to them.
         if self._partitioned is not None:
             return self._partitioned() * self._cost
+        if getattr(self, "_compact", False):
+            if not self._compact_registered:
+                raise RuntimeError(
+                    "EMDWeightRegularization on the compact layout differentiates through the direct "
+                    "recorded adjoint; train with the direct route (it registers the gradient).")
+            return self._compact_value()
         scope = _weight_regularization_scope.get()
         if self._deduplicate_within_graph and scope is not None and tf.inside_function():
             graph = tf.compat.v1.get_default_graph()
