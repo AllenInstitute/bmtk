@@ -9,7 +9,11 @@ This creates a complete JSON config, synthetic spectrogram, explicit filter bank
 
 The [configuration fragment](input.fragment.json) keeps `differentiable_projection` off for routine training. Enable it for diagnostic sensitivity maps of selected units with fixed model weights: it replaces the population's native spike-input projection with the continuous projection and prevents joint current sweeps, which can reduce throughput. Other eligible native kernels may remain enabled.
 
-Set `shuffle: true` to reproducibly permute stimulus/window pairs each repeat. Explicit seeds share draws across modules; omitting `seed` derives a default from `run.default_seed` and the module name, separating independently named training and inference inputs. Shuffling retains overlapping-window consistency, but revisiting a stimulus with `cache_rates: false` recomputes its rates.
+The example and fragment define `auditory_train` (`seed: 42`, `shuffle: true`) and `auditory_eval` (`seed: 43`, `shuffle: false`). Select the former in the training parameter set's input list and the latter in the inference input list. The trainer does not shuffle, so enable `shuffle: true` for ordinary minibatch training; keep evaluation ordered. The module default remains `false`.
+
+Evaluation requiring held-out noise needs distinct names when seeds are omitted, or different explicit seeds. Separately defined training and inference modules with the same name and no explicit seed share their default stream; with the same stimulus list, inference restarts at repeat zero and replays the first training pass's realizations. Different names with the same explicit seed also share draws. This example separates noise on the same synthetic stimulus; evaluating generalization to new stimuli also requires held-out stimulus files.
+
+Shuffling preserves overlapping-window consistency, but revisiting a stimulus with `cache_rates: false` recomputes its rates. The two separately defined modules also construct separate filter banks, as described in the guide's memory limits.
 
 Benchmark identical realizations through input generation versus SONATA-file loading and the same GLIF forward/backward workload:
 

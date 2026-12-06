@@ -36,7 +36,7 @@ Configuration
 Merge the following into a complete DPointNet network config::
 
     "inputs": {
-      "audio": {
+      "auditory_train": {
         "node_set": "aud_input",
         "input": "spikes",
         "module": "auditory_generator",
@@ -44,6 +44,19 @@ Merge the following into a complete DPointNet network config::
         "filters_file": "filters.json",
         "kernel_duration_ms": 3000,
         "seed": 42,
+        "shuffle": true,
+        "cache_rates": true,
+        "window_starts": [0, 300, 600],
+        "filter_batch_size": 16
+      },
+      "auditory_eval": {
+        "node_set": "aud_input",
+        "input": "spikes",
+        "module": "auditory_generator",
+        "stimuli": ["sentence.npz"],
+        "filters_file": "filters.json",
+        "kernel_duration_ms": 3000,
+        "seed": 43,
         "shuffle": false,
         "cache_rates": true,
         "window_starts": [0, 300, 600],
@@ -51,8 +64,12 @@ Merge the following into a complete DPointNet network config::
       }
     }
 
-Include ``audio`` in the selected inference or training input list, as with
-``lgn_tf``. Paths follow the normal BMTK config manifest/current-directory
+Include ``auditory_train`` in the training parameter set's input list and
+``auditory_eval`` in the inference input list, as with ``lgn_tf``. The example
+uses distinct explicit seeds for held-out evaluation noise and enables shuffling
+only for training. This separates noise realizations, not the stimulus sets;
+use held-out stimulus files as well when testing generalization to new stimuli.
+Paths follow the normal BMTK config manifest/current-directory
 rules. Prefer manifest paths such as ``$BASE_DIR/sentence.npz`` to bare relative
 paths, which depend on the working directory. The example above is a fragment,
 not a complete network.
@@ -101,8 +118,14 @@ Temporal and stochastic contract
   have distinct default streams. Renaming a module changes its default stream;
   use an explicit seed to preserve it. A new dataset iterator
   restarts at repeat zero. Changing stimulus-list order changes the stream.
-  Modules with the same seed and stimulus order share draws; use different seeds
-  for held-out noise. A training-engine retry that rebuilds iterators also
+  Separately defined training and inference inputs with the same name and no
+  explicit seed have the same default stream. For the same stimulus list,
+  inference starts at repeat zero and replays the first training pass's
+  realizations (possibly in a different window order). Evaluation requiring
+  held-out noise must use distinct module names with omitted seeds, or different
+  explicit seeds. Giving two modules
+  different names but the same explicit seed still shares draws.
+  A training-engine retry that rebuilds iterators also
   restarts at repeat zero and can replay earlier draws.
 * Every repeat samples a whole stimulus before window extraction. Overlapping
   windows therefore share identical spikes. ``window_starts`` uses frame
@@ -114,7 +137,9 @@ Temporal and stochastic contract
   (stimulus-list order, then ``window_starts`` order). Shuffling preserves each
   window's spike realization and metadata, including overlapping windows;
   restarting an iterator reproduces both ordering and spikes. It can change
-  minibatch composition without relying on the trainer to shuffle. Only the
+  minibatch composition. The trainer itself does not shuffle: use
+  ``shuffle: true`` for ordinary minibatch training and keep ``false`` for a
+  fixed evaluation order. Only the
   current stimulus's full draw is retained: returning to a stimulus regenerates
   the same draw. With ``cache_rates: false``, such revisits also recompute rates,
   so shuffling may increase preprocessing cost.

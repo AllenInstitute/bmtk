@@ -60,14 +60,18 @@ def main():
     config_path = prepare(out, **kwargs)
     raw = json.loads(config_path.read_text())
     raw["run"]["seq_len"] = a.steps
-    raw["inputs"]["audio"]["window_starts"] = [a.start]
+    # This comparison deliberately reuses identical draws, rather than testing
+    # held-out evaluation noise. Avoid constructing an unused second bank.
+    raw["inputs"].pop("auditory_eval")
+    raw["inference"]["inputs"] = ["auditory_train"]
+    raw["inputs"]["auditory_train"].update(window_starts=[a.start], shuffle=False)
     config_path.write_text(json.dumps(raw, indent=2))
     fixture_preparation_s = time.perf_counter() - t0
     t0 = time.perf_counter()
     config = dpointnet.Config.from_json(str(config_path))
     config.build_env()
     rnn = dpointnet.RNN.from_config(config)
-    mod = rnn.input_modules["audio"]
+    mod = rnn.input_modules["auditory_train"]
     preparation_s = time.perf_counter() - t0
     if a.start + a.steps > len(mod.spectrograms[0]):
         raise ValueError("Benchmark window outside stimulus.")

@@ -96,7 +96,7 @@ def prepare(output, gradient=False, nodes=None, spectrogram=None, frequencies=No
     config["run"].update(seq_len=120, batch_size=2)
     config["rnn_cell_params"]["acceleration_profile"] = "compatibility_v1"
     config["inputs"] = {
-        "audio": dict(
+        "auditory_train": dict(
             node_set="virts",
             input="spikes",
             module="auditory_generator",
@@ -104,14 +104,20 @@ def prepare(output, gradient=False, nodes=None, spectrogram=None, frequencies=No
             filters_file=str(output / "filters.json"),
             kernel_duration_ms=float(len(x)),
             seed=42,
+            shuffle=True,
             window_starts=[0, 60],
             differentiable_projection=gradient,
         )
     }
+    # Evaluation uses held-out noise and a fixed window order. Explicit seeds
+    # are not salted by name, so the two seeds must also differ.
+    config["inputs"]["auditory_eval"] = dict(
+        config["inputs"]["auditory_train"], seed=43, shuffle=False
+    )
     config["training"].update(n_epochs=1, steps_per_epoch=2, learning_rate=0.001)
     config["training"]["callbacks"]["callbacks_dir"] = str(output / "callbacks")
-    config["training"]["parameters"][0]["inputs"] = ["audio"]
-    config["inference"]["inputs"] = ["audio"]
+    config["training"]["parameters"][0]["inputs"] = ["auditory_train"]
+    config["inference"]["inputs"] = ["auditory_eval"]
     # One excitatory target class; the reference file lists an unused inhibitory edge set.
     config["networks"]["edges"] = config["networks"]["edges"][:2]
     path = output / "config.json"
@@ -136,7 +142,7 @@ def main():
     t0 = time.perf_counter()
     rnn.train()
     training_s = time.perf_counter() - t0
-    mod = rnn.input_modules["audio"]
+    mod = rnn.input_modules["auditory_train"]
     iterator = DataIterator([mod], 2, 120, ["virts"])
     try:
         spikes, _ = iterator.next_spikes()
@@ -148,6 +154,8 @@ def main():
         "bmtk": bmtk.__file__,
         "training_s": training_s,
         "batch_shape": shape,
+        "input_seeds": {name: mod.seed for name, mod in rnn.input_modules.items()},
+        "input_shuffle": {name: mod.shuffle for name, mod in rnn.input_modules.items()},
         "scope": "Synthetic 8-cell GLIF smoke, not a biological STG checkpoint.",
     }
     if args.gradient:

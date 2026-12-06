@@ -325,11 +325,11 @@ def test_separate_training_and_inference_projection_conflict(tmp_path, gradient)
 
     path = example_config(tmp_path, gradient)
     config = json.loads(path.read_text())
-    inference = dict(config["inputs"]["audio"])
+    inference = dict(config["inputs"]["auditory_train"])
     inference["differentiable_projection"] = not gradient
     config["inference"]["inputs"] = {"audio_inference": inference}
     path.write_text(json.dumps(config))
-    with pytest.raises(ValueError, match="'audio' and 'audio_inference' disagree"):
+    with pytest.raises(ValueError, match="'auditory_train' and 'audio_inference' disagree"):
         RNN.from_config(Config.from_json(str(path)))
 
 
@@ -348,7 +348,7 @@ def test_glif_sensitivity_and_projection_forward_equivalence(tmp_path, monkeypat
                 weights = rnn.model.get_weights()
             else:
                 rnn.model.set_weights(weights)
-            mod = rnn.input_modules["audio"]
+            mod = rnn.input_modules["auditory_train"]
             x = tf.convert_to_tensor(mod.spectrograms[0])
             with tf.GradientTape() as tape:
                 tape.watch(x)
@@ -434,8 +434,9 @@ def test_nonauditory_projection_conflict(tmp_path, module, auditory_first):
     if auditory_first:
         config["inference"]["inputs"] = {"other": other}
     else:
-        audio = config["inputs"].pop("audio")
-        config["inputs"] = {"other": other, "audio": audio}
+        audio = config["inputs"].pop("auditory_train")
+        config["inputs"] = {"other": other, "auditory_train": audio}
+        config["inference"]["inputs"] = ["auditory_train"]
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match="(?:final input_type|already has input_type)"):
         RNN.from_config(Config.from_json(str(path)))
@@ -447,7 +448,7 @@ def test_projection_rechecked_before_model_build(tmp_path):
     rnn = RNN.from_config(Config.from_json(str(example_config(tmp_path, gradient=True))))
     try:
         rnn.get_input_network("virts").options["input_type"] = "spikes"
-        with pytest.raises(ValueError, match="'audio'.*final input_type"):
+        with pytest.raises(ValueError, match="'auditory_train'.*final input_type"):
             rnn.build()
         assert not rnn._model_built
     finally:
