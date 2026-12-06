@@ -4,6 +4,7 @@ Waveforms are prepared once, outside the training graph. ``rates(spectrogram)``
 is the differentiable entry point; the ordinary dataset is an input producer,
 not a differentiable boundary. See docs/autodocs/source/dpointnet_auditory.rst.
 """
+import hashlib
 import json
 from pathlib import Path
 
@@ -278,6 +279,7 @@ class AuditoryGenerator(InputsGeneratorMod):
         count_spikes=False,
         window_starts=None,
         differentiable_projection=False,
+        shuffle=False,
         **kwargs
     ):
         super().__init__(rnn, name, input_network, **kwargs)
@@ -288,22 +290,7 @@ class AuditoryGenerator(InputsGeneratorMod):
         if not isinstance(differentiable_projection, bool):
             raise ValueError("differentiable_projection must be a boolean.")
         projection = "current" if differentiable_projection else "spikes"
-        previous = getattr(input_network, "_auditory_projection_request", None)
-        if previous is not None and previous[1] != projection:
-            raise ValueError(
-                "Auditory inputs {!r} and {!r} disagree on differentiable_projection "
-                "for population {!r}; the projection is population-wide.".format(
-                    previous[0], name, self.population_name
-                )
-            )
-        existing = input_network.options.get("input_type")
-        if existing is not None and existing != projection:
-            raise ValueError(
-                "Auditory input {!r} requests {!r} projection but population {!r} "
-                "already has input_type={!r}.".format(
-                    name, projection, self.population_name, existing
-                )
-            )
+        input_network.request_input_projection(name, projection)
         self.seed = seed if seed is not None else getattr(rnn, "default_seed", None)
         if self.seed is None:
             raise ValueError("Set an auditory seed or run.default_seed.")
@@ -314,6 +301,14 @@ class AuditoryGenerator(InputsGeneratorMod):
         ):
             raise ValueError("Auditory seed must be a nonnegative integer.")
         self.seed = int(self.seed)
+        if seed is None:
+            # Python's hash() varies across processes. Salt only the default;
+            # explicit seeds deliberately retain the shared-draw contract.
+            salt = int.from_bytes(hashlib.sha256(name.encode("utf-8")).digest()[:8], "little")
+            self.seed = int(np.random.SeedSequence([self.seed, salt]).generate_state(1)[0])
+        if not isinstance(shuffle, bool):
+            raise ValueError("shuffle must be a boolean.")
+        self.shuffle = shuffle
         if not stimuli or isinstance(stimuli, str):
             raise ValueError("stimuli must be a nonempty list of NPZ paths.")
         self.spectrograms = []
@@ -346,7 +341,18 @@ class AuditoryGenerator(InputsGeneratorMod):
             nodes = json.loads(Path(filters_file).read_text())
         mapping = TFIDMap().bmtk2tf_id_map(input_network.population_name)
         node_ids = np.flatnonzero(mapping >= 0)
-        by_id = {int(node["node_id"]): node for node in nodes}
+        by_id = {}
+        for node in nodes:
+            node_id = node.get("node_id")
+            if (
+                isinstance(node_id, (bool, np.bool_))
+                or not isinstance(node_id, (int, np.integer))
+                or node_id < 0
+            ):
+                raise ValueError(
+                    "Filter node_id={!r} must be a nonnegative integer.".format(node_id)
+                )
+            by_id[int(node_id)] = node
         if len(by_id) != len(nodes) or set(by_id) != set(node_ids.tolist()):
             raise ValueError(
                 "Filter node_ids must uniquely match the input population."
@@ -368,11 +374,9 @@ class AuditoryGenerator(InputsGeneratorMod):
         self._rates = None
         # The existing continuous projection differentiates input amplitudes.
         # Ordinary spike projection intentionally omits that VJP.
-        # Register even the default choice so later modules cannot silently
-        # change an earlier module's projection. Only opt-in writes an override.
+        # The network records the required projection and rechecks it after
+        # parsing and before model build. Only opt-in writes an override.
         self.input_network.input_type = "spikes"
-        if previous is None:
-            self.input_network._auditory_projection_request = (name, projection)
         if differentiable_projection:
             self.input_network.options["input_type"] = "current"
 
@@ -401,27 +405,40 @@ class AuditoryGenerator(InputsGeneratorMod):
         def generate():
             repeat = 0
             while True:
-                for stimulus, x in enumerate(self.spectrograms):
-                    rates = (
-                        self._rates[stimulus]
-                        if self.cache_rates
-                        else self.bank.rates(x)
+                n_windows = len(self.window_starts)
+                order = np.arange(len(self.spectrograms) * n_windows)
+                if self.shuffle:
+                    # Separate the ordering stream from spike sampling.
+                    rng = np.random.default_rng(
+                        np.random.SeedSequence([self.seed, repeat], spawn_key=(1,))
                     )
-                    # SeedSequence is host-only, independent of global RNG and of batch size.
-                    pair = (
-                        np.random.SeedSequence([self.seed, stimulus, repeat])
-                        .generate_state(2)
-                        .view(np.int32)
-                    )
-                    spikes = self.bank.sample(
-                        rates, pair, count_spikes=self.count_spikes
-                    )
-                    for start in self.window_starts:
-                        yield tf.cast(spikes[start : start + seq_len], dtype), {
-                            "stimulus_index": np.array([stimulus], np.int64),
-                            "repeat_index": np.array([repeat], np.int64),
-                            "window_start": np.array([start], np.int64),
-                        }
+                    rng.shuffle(order)
+                previous_stimulus = None
+                for index in order:
+                    stimulus, window = divmod(int(index), n_windows)
+                    if stimulus != previous_stimulus:
+                        rates = (
+                            self._rates[stimulus]
+                            if self.cache_rates
+                            else self.bank.rates(self.spectrograms[stimulus])
+                        )
+                        # A revisit regenerates the identical whole-stimulus draw,
+                        # keeping overlap consistent without caching corpus spikes.
+                        pair = (
+                            np.random.SeedSequence([self.seed, stimulus, repeat])
+                            .generate_state(2)
+                            .view(np.int32)
+                        )
+                        spikes = self.bank.sample(
+                            rates, pair, count_spikes=self.count_spikes
+                        )
+                        previous_stimulus = stimulus
+                    start = self.window_starts[window]
+                    yield tf.cast(spikes[start : start + seq_len], dtype), {
+                        "stimulus_index": np.array([stimulus], np.int64),
+                        "repeat_index": np.array([repeat], np.int64),
+                        "window_start": np.array([start], np.int64),
+                    }
                 repeat += 1
 
         return tf.data.Dataset.from_generator(

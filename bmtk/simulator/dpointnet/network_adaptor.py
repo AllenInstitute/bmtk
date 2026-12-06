@@ -66,6 +66,7 @@ class NetworkAdaptor:
         # and predictions inputs but only of the same type.
         self._input_type = None
         self._input_options = {}
+        self._input_projection_requests = {}
         self._source_tf_ids = None
         self._target_tf_ids = None
         self._edge_type_ids = None
@@ -109,6 +110,34 @@ class NetworkAdaptor:
             return self.n_nodes
         else:
             return 0
+
+    def request_input_projection(self, module_name, projection):
+        """Record a module's required population-wide projection, without setting it."""
+        for other, requested in self._input_projection_requests.items():
+            if requested != projection:
+                raise ValueError(
+                    f"Inputs {other!r} and {module_name!r} disagree on the projection "
+                    f"for population {self.name!r}; differentiable_projection must "
+                    "agree across auditory inputs."
+                )
+        existing = self.options.get('input_type')
+        if existing is not None and existing != projection:
+            raise ValueError(
+                f"Input {module_name!r} requests {projection!r} projection but "
+                f"population {self.name!r} already has input_type={existing!r}."
+            )
+        self._input_projection_requests[module_name] = projection
+
+    def validate_input_projection(self):
+        """Reject a later module or option override that invalidates a request."""
+        resolved = self.options.get('input_type', self.input_type)
+        for name, requested in self._input_projection_requests.items():
+            if resolved != requested:
+                raise ValueError(
+                    f"Input {name!r} requires {requested!r} projection for population "
+                    f"{self.name!r}, but the final input_type is {resolved!r}. "
+                    "Input modules sharing a population must agree on its projection."
+                )
 
     @property
     def input_options(self):

@@ -44,6 +44,7 @@ Merge the following into a complete DPointNet network config::
         "filters_file": "filters.json",
         "kernel_duration_ms": 3000,
         "seed": 42,
+        "shuffle": false,
         "cache_rates": true,
         "window_starts": [0, 300, 600],
         "filter_batch_size": 16
@@ -60,7 +61,8 @@ not a complete network.
 ``node_id``, ``y``, ``t_mod_freq``, ``sp_mod_freq``, ``sigma_f``, ``b_t``,
 ``order_t``, ``psi``, ``direction``, ``amplitude``, ``delay`` (ms), and optional
 ``spont_fr`` (Hz, default 2). Without this file the input SONATA node table
-supplies those fields. IDs must uniquely match the entire input population;
+supplies those fields. IDs must be nonnegative integers (not floats, strings or
+booleans) and uniquely match the entire input population;
 columns are explicitly reordered to its TensorFlow ID map. This prevents a
 reordered node table from silently changing afferent connectivity. The separate
 file also permits an explicitly recorded original bank when a network's stored
@@ -84,7 +86,7 @@ Temporal and stochastic contract
   Keep real preceding context in the spectrogram when the experiment needs it.
   Scaling is the offline FilterNet factor ``1000/frame_rate = dt_ms``.
 * Rates are ``relu(drive + spont_fr)`` in Hz, cached in memory by default.
-  ``cache_rates: false`` recomputes them each realization. FFT temporaries are
+  ``cache_rates: false`` recomputes them when visiting a stimulus. FFT temporaries are
   chunked over filters; the sparse kernel bank and cached rates still consume
   memory proportional to bank and stimulus size. There is no persistent cache.
 * Default draws are binary Poisson occupancy with probability
@@ -93,7 +95,11 @@ Temporal and stochastic contract
   fallback Poisson implementation. Those streams are not bitwise identical;
   occupancy also differs from the historical low-rate approximation ``rate*dt``.
 * Seeds are independent of global NumPy/TensorFlow RNG state, and keyed by
-  configured nonnegative integer seed, stimulus-list index and repeat. A new dataset iterator
+  resolved nonnegative integer seed, stimulus-list index and repeat. An explicit
+  ``seed`` is used unchanged. Otherwise ``run.default_seed`` is salted with a
+  stable SHA-256 hash of the input module's name, so separately named modules
+  have distinct default streams. Renaming a module changes its default stream;
+  use an explicit seed to preserve it. A new dataset iterator
   restarts at repeat zero. Changing stimulus-list order changes the stream.
   Modules with the same seed and stimulus order share draws; use different seeds
   for held-out noise. A training-engine retry that rebuilds iterators also
@@ -103,6 +109,15 @@ Temporal and stochastic contract
   indices; all windows must fit, otherwise construction fails. There is no
   silent truncation or padding. Metadata contains stimulus, repeat and start.
   The model sampling interval must equal the spectrogram interval.
+* ``shuffle: true`` optionally permutes all stimulus/window pairs within each
+  repeat using a separate, seeded ordering stream. The default is ``false``
+  (stimulus-list order, then ``window_starts`` order). Shuffling preserves each
+  window's spike realization and metadata, including overlapping windows;
+  restarting an iterator reproduces both ordering and spikes. It can change
+  minibatch composition without relying on the trainer to shuffle. Only the
+  current stimulus's full draw is retained: returning to a stimulus regenerates
+  the same draw. With ``cache_rates: false``, such revisits also recompute rates,
+  so shuffling may increase preprocessing cost.
 * Window metadata does **not** carry RNN state. The ordinary DPointNet training
   engine treats examples as training sequences according to its state policy.
   For a stateful sentence rollout, generate a whole sentence and explicitly
@@ -111,6 +126,10 @@ Temporal and stochastic contract
 
 Gradients and scientific interpretation
 ---------------------------------------
+
+The intended use is diagnostic sensitivity analysis: for example, identifying
+spectrogram regions that influence a selected auditory unit's response while
+holding the trained model's weights fixed.
 
 ``AuditoryFilterBank.rates(active_spectrogram)`` recomputes from the active tensor
 inside ``GradientTape``. Small-bank ``tf.function`` execution is tested; full-bank
@@ -132,7 +151,7 @@ amplitude gradient. For a sensitivity experiment set
 existing continuous sparse projection while the generator continues to supply
 sampled spikes. Its weighted sum is mathematically the same for binary/count
 inputs, but floating-point summation may differ from the optimized spike path.
-Keep it off for ordinary reproduction. Downstream GLIF spike gradients are
+Keep it off for routine training and ordinary reproduction. Downstream GLIF spike gradients are
 also surrogates. Finite differences should validate the deterministic rates,
 while actual forward interventions test downstream directional predictions.
 A connected gradient alone is not evidence that an edit improves a response.
@@ -145,6 +164,11 @@ Prefer referencing the same named input from training and inference when they
 share settings. The continuous projection prevents automatic joint current
 sweeps; other eligible native kernels can remain enabled. It is incompatible with
 ``use_csr_master_weights=True`` (also required by neuron partitioning).
+The input population uses the continuous projection instead of native spike-input
+projection, which can reduce throughput. Enable this diagnostic mode only when
+input gradients are needed. Projection requirements are checked again after
+input parsing and before model construction, including overrides by non-auditory
+modules sharing the population.
 
 Runnable example
 ----------------

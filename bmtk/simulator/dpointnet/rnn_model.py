@@ -483,6 +483,12 @@ class RNN:
         training=None,
         **kwargs,
     ):
+        # Modules share population options; a later definition may have changed
+        # the projection required by an earlier input (including input gradients).
+        for network in self._input_networks.values():
+            validate = getattr(network, 'validate_input_projection', None)
+            if validate is not None:
+                validate()
         if training is None:
             training = self.training_engine is not None
         cell_params = self._resolve_cell_params(
@@ -1352,6 +1358,10 @@ class RNN:
                 )
                 mod_instances.append((mod_name, mod))
 
+        for _, mod in mod_instances:
+            validate = getattr(mod.input_network, 'validate_input_projection', None)
+            if validate is not None:
+                validate()
         return mod_instances
 
     def set_training(self, training_engine=None, **training_params):

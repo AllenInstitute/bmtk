@@ -16,6 +16,7 @@ from bmtk.simulator.dpointnet.input_modules.auditory_generator import (
 from bmtk.simulator.dpointnet.id_maps import TFIDMap
 from bmtk.simulator.dpointnet.data_iterator import DataIterator
 from bmtk.simulator.dpointnet.rnn_model import RNN
+from bmtk.simulator.dpointnet.network_adaptor import NetworkAdaptor
 
 
 @pytest.fixture(autouse=True)
@@ -114,7 +115,7 @@ def test_seed_statistics_and_explicit_surrogate(counts):
     )
 
 
-def module_fixture(tmp_path, cache=True, gradient=False):
+def module_fixture(tmp_path, cache=True, gradient=False, **options):
     # Deliberately shuffled, noncontiguous IDs; output must follow TF IDs.
     pop = "auditory_test"
     TFIDMap().reset()
@@ -127,7 +128,12 @@ def module_fixture(tmp_path, cache=True, gradient=False):
     x = np.random.default_rng(31).uniform(-1, 1, (140, 13)).astype(np.float32)
     spec = tmp_path / "stimulus.npz"
     np.savez(spec, spectrogram=x, frequencies=np.linspace(0, 6, 13), dt_ms=1.0)
-    network = SimpleNamespace(name=pop, population_name=pop, n_nodes=3, options={})
+    class InputNetwork(NetworkAdaptor):
+        @property
+        def n_nodes(self):
+            return 3
+
+    network = InputNetwork(pop, "input")
     rnn = SimpleNamespace(
         default_seed=321,
         dt=1.0,
@@ -147,6 +153,7 @@ def module_fixture(tmp_path, cache=True, gradient=False):
             differentiable_projection=gradient,
         )
     }
+    config["aud"].update(options)
     mod = RNN.parse_input_mods_from_config(rnn, config)[0][1]
     return mod, x
 
@@ -258,6 +265,7 @@ def test_multiple_stimuli_counts_and_sonata_route(tmp_path):
         kernel_duration_ms=80,
         count_spikes=True,
         window_starts=[0, 40],
+        seed=321,  # Explicit seeds share draws across differently named modules.
     )
     cached = AuditoryGenerator(mod.rnn, "sonata", mod.input_network, **args)
     uncached = AuditoryGenerator(
@@ -394,3 +402,112 @@ def test_filter_identity_mismatch_rejected(tmp_path):
             80,
             filters_file=str(path),
         )
+
+
+@pytest.mark.parametrize("node_id", [17.9, -0.5, -1, 17.0, "17", True, None, float("nan"), float("inf")])
+def test_filter_ids_reject_nonintegers_before_conversion(tmp_path, node_id):
+    mod, _ = module_fixture(tmp_path)
+    path = tmp_path / "filters.json"
+    rows = json.loads(path.read_text())
+    rows[0]["node_id"] = node_id
+    path.write_text(json.dumps(rows))
+    with pytest.raises(ValueError, match="node_id=.*nonnegative integer"):
+        another_module(mod, tmp_path)
+
+
+@pytest.mark.parametrize("module", ["spikes_files", "random"])
+@pytest.mark.parametrize("auditory_first", [False, True])
+def test_nonauditory_projection_conflict(tmp_path, module, auditory_first):
+    from bmtk.simulator.dpointnet import Config
+
+    path = example_config(tmp_path, gradient=True)
+    config = json.loads(path.read_text())
+    other = dict(node_set="virts", input="spikes", module=module)
+    if module == "spikes_files":
+        # Construction expands paths; projection validation must fail before
+        # any file is read or a model is built.
+        spikes = tmp_path / "unused_spikes.h5"
+        spikes.touch()
+        other["spikes_paths"] = str(spikes)
+    else:
+        other["firing_rate"] = 10.0
+    if auditory_first:
+        config["inference"]["inputs"] = {"other": other}
+    else:
+        audio = config["inputs"].pop("audio")
+        config["inputs"] = {"other": other, "audio": audio}
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="(?:final input_type|already has input_type)"):
+        RNN.from_config(Config.from_json(str(path)))
+
+
+def test_projection_rechecked_before_model_build(tmp_path):
+    from bmtk.simulator.dpointnet import Config
+
+    rnn = RNN.from_config(Config.from_json(str(example_config(tmp_path, gradient=True))))
+    try:
+        rnn.get_input_network("virts").options["input_type"] = "spikes"
+        with pytest.raises(ValueError, match="'audio'.*final input_type"):
+            rnn.build()
+        assert not rnn._model_built
+    finally:
+        rnn.cleanup()
+
+
+def test_default_seed_is_stable_and_distinct_by_module_name(tmp_path):
+    mod, _ = module_fixture(tmp_path)
+    other = another_module(mod, tmp_path)
+    rebuilt = another_module(mod, tmp_path)
+    assert mod.seed != other.seed
+    assert other.seed == rebuilt.seed
+    a = next(iter(mod.create_generator(100)))[0]
+    b = next(iter(other.create_generator(100)))[0]
+    np.testing.assert_array_equal(b, next(iter(rebuilt.create_generator(100)))[0])
+    assert not np.array_equal(a, b)
+    explicit = another_module(mod, tmp_path, seed=mod.seed, window_starts=[0, 40])
+    assert explicit.seed == mod.seed
+    np.testing.assert_array_equal(a, next(iter(explicit.create_generator(100)))[0])
+
+
+@pytest.mark.parametrize("cache", [False, True])
+@pytest.mark.parametrize("counts", [False, True])
+def test_shuffle_preserves_draws_coverage_and_overlapping_windows(tmp_path, cache, counts):
+    mod, _ = module_fixture(tmp_path, cache=cache, count_spikes=counts, seed=42)
+    path = tmp_path / "second.npz"
+    np.savez(path, spectrogram=mod.spectrograms[0] * 0.5,
+             frequencies=mod.frequencies, dt_ms=1.0)
+    args = dict(
+        stimuli=[str(tmp_path / "stimulus.npz"), str(path)],
+        filters_file=str(tmp_path / "filters.json"), kernel_duration_ms=80,
+        window_starts=[0, 20, 40], cache_rates=cache, count_spikes=counts, seed=42,
+    )
+    ordered = AuditoryGenerator(mod.rnn, "ordered", mod.input_network, **args)
+    shuffled = AuditoryGenerator(mod.rnn, "shuffled", mod.input_network, shuffle=True, **args)
+
+    def collect(generator):
+        samples = list(generator.create_generator(100).take(18))
+        keys = [tuple(int(m[k][0]) for k in ("repeat_index", "stimulus_index", "window_start"))
+                for _, m in samples]
+        return keys, {key: np.asarray(sample[0]) for key, sample in zip(keys, samples)}
+
+    keys, expected = collect(ordered)
+    permuted, actual = collect(shuffled)
+    replayed, replay = collect(shuffled)
+    assert keys != permuted
+    assert permuted == replayed
+    assert len(actual) == 18 and set(keys) == set(permuted)
+    assert [key[1:] for key in permuted[:6]] != [key[1:] for key in permuted[6:12]]
+    for repeat in range(3):
+        assert {key[0] for key in permuted[repeat * 6 : (repeat + 1) * 6]} == {repeat}
+        for stimulus in range(2):
+            np.testing.assert_array_equal(actual[repeat, stimulus, 0][40:],
+                                          actual[repeat, stimulus, 40][:60])
+    for key in keys:
+        np.testing.assert_array_equal(expected[key], actual[key])
+        np.testing.assert_array_equal(actual[key], replay[key])
+
+
+@pytest.mark.parametrize("shuffle", ["true", 1, None])
+def test_shuffle_requires_boolean(tmp_path, shuffle):
+    with pytest.raises(ValueError, match="shuffle must be a boolean"):
+        module_fixture(tmp_path, shuffle=shuffle)

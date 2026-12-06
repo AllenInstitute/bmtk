@@ -7,6 +7,10 @@ PYTHONPATH=. python examples/dpointnet_auditory/run_auditory.py --output-dir /tm
 
 This creates a complete JSON config, synthetic spectrogram, explicit filter bank and small SONATA network, then trains for two steps. The output report records the imported BMTK path. It contains no licensed speech or trained STG checkpoint. See `docs/autodocs/source/dpointnet_auditory.rst` for the data, window, sampling and gradient contracts.
 
+The [configuration fragment](input.fragment.json) keeps `differentiable_projection` off for routine training. Enable it for diagnostic sensitivity maps of selected units with fixed model weights: it replaces the population's native spike-input projection with the continuous projection and prevents joint current sweeps, which can reduce throughput. Other eligible native kernels may remain enabled.
+
+Set `shuffle: true` to reproducibly permute stimulus/window pairs each repeat. Explicit seeds share draws across modules; omitting `seed` derives a default from `run.default_seed` and the module name, separating independently named training and inference inputs. Shuffling retains overlapping-window consistency, but revisiting a stimulus with `cache_rates: false` recomputes its rates.
+
 Benchmark identical realizations through input generation versus SONATA-file loading and the same GLIF forward/backward workload:
 
 ```bash
