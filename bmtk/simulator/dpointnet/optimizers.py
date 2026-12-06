@@ -245,8 +245,16 @@ class ChunkedAdam(tf.keras.optimizers.Adam):
     def _chunked_shape(self, shape):
         return len(shape) == 1 and shape[0] is not None and shape[0] > self.update_chunk_size
 
+    @staticmethod
+    def _require_one_replica():
+        # Host slots are single plain variables; replicas would update the same slots in turn.
+        if tf.distribute.get_strategy().num_replicas_in_sync != 1:
+            raise ValueError('chunked_adam host_slots=True supports one replica; replica-local host '
+                             'slots are not implemented.')
+
     def add_variable_from_reference(self, reference_variable, name=None, initializer="zeros"):
         if self.host_slots and self._chunked_shape(reference_variable.shape):
+            self._require_one_replica()
             # Bypass the backend's colocation with the (device) model variable and any
             # distribution strategy's variable creator (MirroredStrategy places variables on
             # its replica devices regardless of device scopes): a plain host variable.
@@ -318,6 +326,8 @@ class ChunkedAdam(tf.keras.optimizers.Adam):
         # With host slots (the billion-edge layout) the device master is read without switching
         # it to copy-on-read, after which every dense read would copy it whole.
         copy_free = copy_free_write = None
+        if self.host_slots:
+            self._require_one_replica()
         if self.host_slots and dtype == tf.float32:
             from .custom_ops import compact_inference_ops
 

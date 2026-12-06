@@ -22,6 +22,12 @@ from .custom_ops import compact_inference_ops
 COMPACT_LAYOUT = "compact"
 
 
+def _storage(variable):
+    """The ``tf.Variable`` behind a Keras 3 variable, or ``variable`` itself (``tf.Variable.value`` is a method)."""
+    value = getattr(variable, "value", None)
+    return variable if value is None or callable(value) else value
+
+
 class CompactConnectivity(dict):
     """A compact population: device ``row_ptr``/``targets`` and the host ``host_edge_order``."""
 
@@ -110,7 +116,7 @@ def currents(spikes, connectivity, weights, basis):
     ``tf.custom_gradient`` - the direct recorded adjoint - differentiates the master.
     """
     if weights.trainable:  # as a dense read of the variable reports it
-        _tape.variable_accessed(getattr(weights, "value", weights))
+        _tape.variable_accessed(_storage(weights))
     return compact_inference_ops.training_currents_resource(
         spikes, connectivity["row_ptr"], connectivity["targets"], weights, tf.cast(basis, spikes.dtype),
         connectivity["n_post"], connectivity["n_edges"])
@@ -137,7 +143,7 @@ def host_values(variable, chunk=1 << 26):
         raise ValueError("Host reads of compact masters are an eager boundary.")
     n = int(variable.shape[0])
     values = np.empty(n, np.float32)
-    device = getattr(getattr(variable, "value", variable), "device", None)
+    device = getattr(_storage(variable), "device", None)
     for start in range(0, n, chunk):
         stop = min(start + chunk, n)
         with tf.device(device):

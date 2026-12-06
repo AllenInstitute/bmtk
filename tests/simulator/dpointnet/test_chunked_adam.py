@@ -146,6 +146,33 @@ def test_chunked_adam_host_slots_config_round_trip():
         ChunkedAdam(host_slots="yes")
 
 
+_TWO_REPLICAS = """
+import numpy as np, tensorflow as tf
+cpu = tf.config.list_physical_devices("CPU")[0]
+tf.config.set_logical_device_configuration(cpu, [tf.config.LogicalDeviceConfiguration()] * 2)
+from bmtk.simulator.dpointnet.optimizers import ChunkedAdam
+strategy = tf.distribute.MirroredStrategy(["/CPU:0", "/CPU:1"])
+with strategy.scope():
+    variable = tf.keras.Variable(np.zeros(300, np.float32), name="big")
+    optimizer = ChunkedAdam(learning_rate=0.1, update_chunk_size=128, host_slots=True)
+try:
+    strategy.run(tf.function(lambda: optimizer.apply_gradients([(tf.ones([300]), variable)])))
+except ValueError as error:
+    print("REJECTED", error)
+"""
+
+
+def test_chunked_adam_host_slots_reject_multiple_replicas():
+    """Replicas would update one set of shared host slots in turn; refuse instead."""
+    import os
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, "-c", _TWO_REPLICAS], capture_output=True, text=True,
+                            env=dict(os.environ, CUDA_VISIBLE_DEVICES=""), timeout=300)
+    assert "REJECTED" in result.stdout and "one replica" in result.stdout, result.stdout + result.stderr
+
+
 @pytest.mark.skipif(not tf.config.list_logical_devices("GPU"), reason="needs a GPU")
 def test_chunked_adam_host_condition_and_slots_stay_on_host():
     """A host sign condition is sliced per chunk: device memory never holds it (or the slots) whole."""

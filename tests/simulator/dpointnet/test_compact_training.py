@@ -182,6 +182,43 @@ def test_resource_scatter_add_accumulates_repeated_rows():
         np.testing.assert_array_equal(gradient.numpy(), [0.0, 0.75, 0.0, -1.0])
 
 
+def test_compact_currents_report_plain_tf_variables_to_the_tape():
+    """``tf.Variable.value`` is a method: the tape must see the variable, not a bound method."""
+    from bmtk.simulator.dpointnet import compact_training
+
+    case = _case(np.random.default_rng(3), 2, tf.float32)
+    connectivity = {"row_ptr": tf.constant(case["row_ptr"]), "targets": tf.constant(case["packed"]),
+                    "n_post": case["neurons"], "n_edges": len(case["packed"])}
+    with tf.device("/CPU:0"):
+        weights = tf.Variable(case["weights"])
+        with tf.GradientTape() as tape:
+            compact_training.currents(tf.constant(case["spikes"]), connectivity, weights, case["basis"])
+    assert [variable.ref() for variable in tape.watched_variables()] == [weights.ref()]
+    assert compact_training._storage(weights) is weights
+
+
+@pytest.mark.parametrize("row_ptr", [[-1, 1], [0, 2], [1, 1], [0, 1, 0, 1]])
+def test_cpu_resource_ops_reject_invalid_row_offsets(row_ptr):
+    """Malformed offsets fail instead of reading or writing outside the edge buffers."""
+    from bmtk.simulator.dpointnet import compact_training
+
+    row_ptr = np.asarray(row_ptr, np.int64)
+    rows = len(row_ptr) - 1
+    connectivity = {"row_ptr": tf.constant(row_ptr), "targets": tf.constant([0], tf.uint32),
+                    "n_post": 1, "n_edges": 1}
+    with tf.device("/CPU:0"):
+        weights = tf.Variable([1.0])
+        gradient = compact_training.new_gradient_variable("g")
+        compact_training.zero(gradient, 1)
+        spikes, basis = tf.ones([1, rows]), tf.ones([1, 1])
+        with pytest.raises(tf.errors.InvalidArgumentError, match="compact row"):
+            compact_training.currents(spikes, connectivity, weights, basis)
+        with pytest.raises(tf.errors.InvalidArgumentError, match="compact row"):
+            compact_training.reverse(spikes, tf.ones([1, 1]), connectivity, weights, basis,
+                                     tf.constant(1.0), gradient)
+    np.testing.assert_array_equal(gradient.numpy(), [0.0])
+
+
 @pytest.mark.skipif(not tf.config.list_logical_devices("GPU"), reason="needs a GPU")
 def test_gpu_resource_reverse_updates_in_place_in_a_loop():
     """Five reverse steps on a 1 GiB gradient variable inside a while loop allocate no edge-sized copy."""
@@ -306,6 +343,153 @@ def test_compact_direct_update_matches_standard_layout(float32_policy, monkeypat
     assert len(standard_masters) == len(compact_masters)
     for expected, actual in zip(standard_masters, compact_masters):
         np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-7)
+
+
+def _sum_weight_loss(variable, cost):
+    """``cost * sum(w)`` on a compact master: its in-place gradient is ``cost`` on every edge."""
+    from bmtk.simulator.dpointnet.loss_functions import StreamingSpikeLoss
+
+    class SumWeightLoss(_SumWeightLoss, StreamingSpikeLoss):
+        pass
+
+    return SumWeightLoss(variable, cost)
+
+
+class _SumWeightLoss:
+    def __init__(self, variable, cost):
+        self.variable, self.cost = variable, cost
+
+    def compact_weight_gradient(self):
+        return self.variable, self.add
+
+    def add(self, gradient):
+        from bmtk.simulator.dpointnet import compact_training
+
+        n = int(self.variable.shape[0])
+        return compact_training.scatter_add(gradient, tf.range(n, dtype=tf.int64), tf.fill([n], self.cost), n)
+
+    def __call__(self, **kwargs):
+        return tf.constant(0.0)
+
+
+def _compact_engine(loss_groups, approach="single", batch_size=32, **engine_options):
+    """A compact cell and a training engine with one parameter group per ``loss_groups`` entry."""
+    from types import SimpleNamespace
+
+    from bmtk.simulator.dpointnet.training import TrainingEngine
+    from test_direct_recorded_adjoint import _model
+    from test_precision_credit import make_cell
+
+    tf.keras.utils.set_random_seed(17)
+    cell = make_cell("nest", selective=False, batch_size=32, hard_reset_gradient_mode="soft_surrogate",
+                     **dict(STATE_OPTIONS, use_csr_master_weights=True, recurrent_layout="compact"))
+    states = list(cell.zero_state(32, cell.compute_dtype))
+    states[1] = tf.tile(tf.cast([[0.9, 1.1]], states[1].dtype), [32, 1])
+    model = _model(cell, tuple(states))
+    rnn = SimpleNamespace(
+        cell=cell, extractor_model=model, model=model, dt=1.0, seq_len=7, _cell=cell,
+        strategy=tf.distribute.get_strategy(),
+        _unpack_extractor_output=lambda flat: ((flat[0], flat[1]), *flat[2:]),
+    )
+    engine = TrainingEngine(rnn, 1, 1, training_approach=approach, gradient_checkpoint_chunk_size=3,
+                            **engine_options)
+    for index, losses in enumerate(loss_groups):
+        parameter = engine.add_parameters(f"p{index}", batch_size=batch_size, seq_len=7)
+        for name, loss in losses(rnn).items():
+            parameter.add_loss_function(name, loss)
+    engine._inputs_sig_factory = SimpleNamespace(build=lambda ys: ys, lu_tables=[{} for _ in loss_groups])
+    engine.set_optimizer(tf.keras.optimizers.Adam(0.001, epsilon=1e-11))
+    return cell, tuple(states), engine
+
+
+def _recurrent_index(cell, engine):
+    same = engine._extractor_forward._same_variable
+    return next(i for i, variable in enumerate(engine.rnn.model.trainable_variables)
+                if same(variable, cell.recurrent_weight_values))
+
+
+def test_compact_layout_rejects_non_direct_training_routes(float32_policy):
+    """Compact projections have no tape gradient: other routes must raise, not train without credit."""
+    from test_direct_recorded_adjoint import _rate_losses
+
+    if not _direct_available():
+        pytest.skip("Authorized GPU and rebuilt CUDA operators required.")
+    cell, _, engine = _compact_engine([_rate_losses], recorded_adjoint=False)
+    try:
+        assert cell.direct_route_gradients_only
+        with pytest.raises(ValueError, match="exact gradients only on the direct recorded adjoint"):
+            engine.prepare_gradient_checkpointing()
+    finally:
+        cell.close_fused_cuda()
+
+
+def test_compact_weight_loss_alone_still_gets_its_gradient(float32_policy):
+    """An objective of in-place weight losses alone never runs the rollout's reverse."""
+    if not _direct_available():
+        pytest.skip("Authorized GPU and rebuilt CUDA operators required.")
+    cell, states, engine = _compact_engine(
+        [lambda rnn: {"sum": _sum_weight_loss(rnn.cell.recurrent_weight_values, 0.25)}])
+    try:
+        engine.prepare_gradient_checkpointing()
+        assert engine.recorded_adjoint == "direct"
+        values = tf.zeros((32, 7, 0), cell.compute_dtype)
+        _, gradients, _ = tf.function(lambda: engine._single_gradients((values,), {}, states))()
+        index = _recurrent_index(cell, engine)
+        np.testing.assert_array_equal(gradients[index].numpy(), 0.25)
+        assert all(gradient is None for i, gradient in enumerate(gradients) if i != index)
+    finally:
+        cell.close_fused_cuda()
+
+
+def test_compact_series_weight_losses_reach_only_their_parameter_group(float32_policy):
+    """``series`` evaluates each group's objective alone; its weight losses must not leak into others."""
+    from test_direct_recorded_adjoint import _rate_losses
+
+    if not _direct_available():
+        pytest.skip("Authorized GPU and rebuilt CUDA operators required.")
+
+    def with_sum(rnn):
+        return dict(_rate_losses(rnn), sum=_sum_weight_loss(rnn.cell.recurrent_weight_values, 0.25))
+
+    results = []
+    for groups in ([with_sum, _rate_losses], [_rate_losses, _rate_losses]):
+        cell, states, engine = _compact_engine(groups, approach="series")
+        try:
+            engine.prepare_gradient_checkpointing()
+            values = tf.zeros((32, 7, 0), cell.compute_dtype)
+            index = _recurrent_index(cell, engine)
+            gradients = []
+            for parameter_index in range(2):
+                _, grads = tf.function(
+                    lambda: engine._train_step_parameter_gradients(values, {}, states, parameter_index))()
+                gradients.append([None if g is None else g.numpy() for g in grads])
+            results.append(gradients)
+        finally:
+            cell.close_fused_cuda()
+    (with_first, with_second), (plain_first, plain_second) = results
+    for a, b in zip(with_second, plain_second):
+        np.testing.assert_array_equal(a, b)
+    for i, (a, b) in enumerate(zip(with_first, plain_first)):
+        np.testing.assert_allclose(a - b, 0.25 if i == index else 0.0, rtol=0, atol=1e-6)
+
+
+def test_compact_parallel_validation_streams_statistics(float32_policy):
+    """``parallel`` validation uses the streaming runner, not the dense full-sequence extractor."""
+    from test_direct_recorded_adjoint import _rate_losses
+
+    if not _direct_available():
+        pytest.skip("Authorized GPU and rebuilt CUDA operators required.")
+    cell, states, engine = _compact_engine([_rate_losses, _rate_losses], approach="parallel", batch_size=16)
+    try:
+        engine.prepare_gradient_checkpointing()
+        assert engine._streaming_validation()
+        assert not hasattr(engine.rnn, "run_extractor")  # the dense path would fail here
+        values = tf.zeros((16, 7, 0), cell.compute_dtype)
+        losses = tf.function(
+            lambda: engine._validation_step((values, values), ({}, {}), states, "parallel"))()
+        assert np.isfinite(losses["__total_loss"].numpy())
+    finally:
+        cell.close_fused_cuda()
 
 
 # -- memory-bounded EMD on the compact layout ----------------------------------------------

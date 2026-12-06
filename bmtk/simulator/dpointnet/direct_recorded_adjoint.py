@@ -692,10 +692,9 @@ class DirectRecordedAdjointRunner:
         self._stores = {}
         self.compact = bool(getattr(cell, "_compact_training", False))
         # Compact layout: one FP32 weight-gradient variable per trainable population (recurrent
-        # first, then the named inputs), written in place by the reverse and by registered
-        # weight-loss addends ``(variable, add(gradient_variable))``; see add_weight_gradient.
+        # first, then the named inputs), written in place by the reverse and by the weight-loss
+        # addends ``(variable, add(gradient_variable))`` of each call; see check_weight_gradients.
         self._compact_gradients = {}
-        self.weight_gradient_addends = []
         if self.compact and not self.forward_only:
             variables = [cell.recurrent_weight_values] + [net["input_weight_values"] for net in cell.inputs.values()]
             for index, variable in enumerate(variables):
@@ -1439,7 +1438,8 @@ class DirectRecordedAdjointRunner:
     # -- reverse driver ------------------------------------------------------------------
 
     def _backward(self, inputs, initial_state, final_state, records, sampled_traces,
-                  count_gradients, trace_gradients, penalty_gradient, state_gradients, variables):
+                  count_gradients, trace_gradients, penalty_gradient, state_gradients, variables,
+                  weight_gradients=()):
         cell = self.cell
         batch, length = int(inputs.shape[0]), self.sequence_length
         voltages, words, asc_snapshots, tables, noise_steps, buffered, frames = records
@@ -1774,7 +1774,8 @@ class DirectRecordedAdjointRunner:
                     parallel_iterations=1,
                 )
             if step.compact:
-                accumulators = self._compact_weight_gradients(step, populations, accumulate, carry)
+                accumulators = self._compact_weight_gradients(
+                    step.compact_gradients, populations, accumulate, carry, weight_gradients)
         grad_v, grad_asc, grad_rise, grad_psc, grad_history, history_credit = carry
         grad_history = grad_history + history_credit
         initial_gradients = [None] * len(initial_state)
@@ -1801,18 +1802,21 @@ class DirectRecordedAdjointRunner:
             variable_gradients.append(gradient)
         return tuple(initial_gradients), variable_gradients
 
-    def add_weight_gradient(self, variable, add):
-        """Register ``add(gradient_variable)``: in-place gradient of a weight loss on ``variable``.
+    def check_weight_gradients(self, weight_gradients):
+        """Validate in-place weight-loss addends ``(variable, add(gradient_variable))``.
 
-        Compact layout only. ``add`` runs after the reverse, before the gradient is read, and
-        must write ``d(loss_for_gradient) / d(variable)`` into the FP32 variable in place; the
-        loss must then contribute no tape gradient of its own (``tf.stop_gradient``).
+        Compact layout only. ``add`` must write ``d(loss) / d(variable)`` into the FP32
+        gradient variable in place; the loss itself must contribute no tape gradient
+        (``tf.stop_gradient``). Pass the addends of exactly the losses a call's objective
+        sums (once per occurrence) to that call, or to :meth:`weight_loss_gradients`.
         """
-        if not self.compact:
+        weight_gradients = tuple(weight_gradients)
+        if weight_gradients and not self.compact:
             raise ValueError("In-place weight-loss gradients require the compact training layout.")
-        if not any(self._same_variable(owner, variable) for owner in self._compact_variables()):
-            raise ValueError("In-place weight-loss gradients apply to a trainable compact master.")
-        self.weight_gradient_addends.append((variable, add))
+        for variable, _ in weight_gradients:
+            if not any(self._same_variable(owner, variable) for owner in self._compact_variables()):
+                raise ValueError("In-place weight-loss gradients apply to a trainable compact master.")
+        return weight_gradients
 
     @staticmethod
     def _same_variable(owner, variable):
@@ -1823,30 +1827,58 @@ class DirectRecordedAdjointRunner:
             net["input_weight_values"] for net in self.cell.inputs.values()]
         return [variables[index] for index in self._compact_gradients]
 
-    def _compact_weight_gradients(self, step, populations, accumulate, carry):
+    def _apply_weight_gradients(self, gradients, variables, weight_gradients):
+        added = []
+        for variable, add in weight_gradients:
+            for index, gradient in gradients.items():
+                if self._same_variable(variables[index], variable):
+                    added.append(add(gradient))
+        return [op for op in added if op is not None]
+
+    def _compact_weight_gradients(self, gradients, populations, accumulate, carry, weight_gradients):
         """Gradient tensors of the compact populations after the reverse and the weight-loss addends."""
         with tf.control_dependencies(tf.nest.flatten(carry)):
-            added = []
-            for variable, add in self.weight_gradient_addends:
-                for index, gradient in step.compact_gradients.items():
-                    if self._same_variable(populations[index]["variable"], variable):
-                        added.append(add(gradient))
+            added = self._apply_weight_gradients(
+                gradients, [population["variable"] for population in populations], weight_gradients)
         reads = []
-        with tf.control_dependencies([op for op in added if op is not None]):
+        with tf.control_dependencies(added):
             for index, (population, keep) in enumerate(zip(populations, accumulate)):
                 if not keep:
                     reads.append(tf.zeros([0], tf.float32))
                     continue
-                gradient = step.compact_gradients[index]
-                reads.append(tf.ensure_shape(gradient.read_value(), population["variable"].shape))
+                reads.append(tf.ensure_shape(gradients[index].read_value(), population["variable"].shape))
         return tuple(reads)
+
+    def weight_loss_gradients(self, weight_gradients):
+        """``[(variable, gradient)]`` of in-place weight losses alone (no rollout reverse).
+
+        For objectives whose activity terms do not reach the rollout, so the tape never runs
+        the reverse that would otherwise add these gradients.
+        """
+        weight_gradients = self.check_weight_gradients(weight_gradients)
+        variables = [self.cell.recurrent_weight_values] + [
+            net["input_weight_values"] for net in self.cell.inputs.values()]
+        resets = [
+            compact_training.zero(gradient, int(variables[index].shape[0]))
+            for index, gradient in self._compact_gradients.items()
+        ]
+        with tf.control_dependencies(resets):
+            added = self._apply_weight_gradients(self._compact_gradients, variables, weight_gradients)
+        result = []
+        with tf.control_dependencies(added + resets):
+            for index, gradient in self._compact_gradients.items():
+                variable = variables[index]
+                if any(self._same_variable(variable, other) for other, _ in weight_gradients):
+                    result.append((variable, tf.ensure_shape(gradient.read_value(), variable.shape)))
+        return result
 
     # -- public ----------------------------------------------------------------------
 
-    def __call__(self, inputs, initial_state, sampled_traces=()):
+    def __call__(self, inputs, initial_state, sampled_traces=(), weight_gradients=()):
         if self.forward_only:
             raise ValueError("A forward-only runner has no reverse; use spike_events().")
         sampled_traces = tuple(sampled_traces)
+        weight_gradients = self.check_weight_gradients(weight_gradients)
         for spec in sampled_traces:
             _window(spec.window, self.sequence_length)
         initial_state = tuple(initial_state)
@@ -1895,7 +1927,7 @@ class DirectRecordedAdjointRunner:
                 initial_gradients, variable_gradients = self._backward(
                     inputs, base_state, state, records, sampled_traces,
                     upstream[:count_end], upstream[count_end:trace_end],
-                    upstream[trace_end], upstream[output_count:], variables,
+                    upstream[trace_end], upstream[output_count:], variables, weight_gradients,
                 )
                 # The extension's initial states (e.g. a warm-up's release state) are not differentiated.
                 arguments = (None,) + tuple(initial_gradients) + (None,) * len(extra_states)

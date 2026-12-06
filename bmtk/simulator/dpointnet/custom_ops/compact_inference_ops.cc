@@ -276,6 +276,18 @@ REGISTER_OP("CompactResourceScatterAdd")
 
 namespace compact_resource {
 
+// Row offsets must start at 0, end at n_edges and never decrease.
+absl::Status CheckOffsets(const Tensor& ptr, int64_t edges) {
+  auto offsets = ptr.flat<int64_t>();
+  const int64_t rows = ptr.NumElements() - 1;
+  if (rows < 0 || offsets(0) != 0 || offsets(rows) != edges)
+    return errors::InvalidArgument("Invalid compact row endpoints");
+  for (int64_t row = 0; row < rows; ++row)
+    if (offsets(row) > offsets(row + 1))
+      return errors::InvalidArgument("Invalid compact row offsets");
+  return absl::OkStatus();
+}
+
 absl::Status Lookup(OpKernelContext* c, int input, int64_t n, core::RefCountPtr<Var>* var) {
   TF_RETURN_IF_ERROR(LookupResource(c, HandleFromInput(c, input), var));
   if (!(*var)->is_initialized)
@@ -305,6 +317,7 @@ class CompactTrainingCurrentsResourceCPU : public OpKernel {
         ptr.NumElements() == spikes.dim_size(1) + 1 && targets.NumElements() == edges_ &&
         basis.dims() == 2 && basis.dim_size(0) > 0,
         errors::InvalidArgument("Invalid compact training forward dimensions"));
+    OP_REQUIRES_OK(c, compact_resource::CheckOffsets(ptr, edges_));
     const int64_t rows = spikes.dim_size(1), batch = spikes.dim_size(0),
                   types = basis.dim_size(0), bases = basis.dim_size(1);
     auto offsets = ptr.flat<int64_t>();
@@ -368,6 +381,7 @@ class CompactTrainingReverseResourceCPU : public OpKernel {
         grad.dim_size(0) == spikes.dim_size(0) * neurons_ && grad.dim_size(1) == basis.dim_size(1) &&
         scale.dims() == 0,
         errors::InvalidArgument("Invalid compact training reverse dimensions"));
+    OP_REQUIRES_OK(c, compact_resource::CheckOffsets(ptr, edges_));
     const int64_t rows = spikes.dim_size(1), batch = spikes.dim_size(0),
                   types = basis.dim_size(0), bases = basis.dim_size(1), pairs = neurons_ * types;
     auto offsets = ptr.flat<int64_t>();

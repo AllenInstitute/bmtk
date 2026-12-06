@@ -68,7 +68,16 @@ with hard reset, FP32 compute and master variables, ``temporal_gradient_precisio
 operators of a current build (the compact library must provide the training
 operators). Mixed precision, multiple replicas, neuron partitioning, recurrent STP,
 the tape-driven recorded adjoint and segmented or dense BPTT are not supported and
-raise. Target/synapse-type packing must fit ``uint32``.
+raise. Named inputs must be spike or count inputs; a continuous current projection
+(``input_type="current"``) raises. Target/synapse-type packing must fit ``uint32``.
+``chunked_adam`` with ``host_slots`` keeps one host copy of the moments and raises
+under more than one replica.
+
+All ``training_approach`` modes are supported. Each evaluation adds the in-place
+gradients of exactly the weight losses its objective sums: in ``series`` and
+``series_accumulate`` a parameter group's EMD reaches only that group's update. An
+objective of weight losses alone, which never runs the rollout's reverse, still
+receives their gradients.
 
 Device memory
 -------------

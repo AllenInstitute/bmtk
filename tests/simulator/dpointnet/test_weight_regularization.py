@@ -393,3 +393,31 @@ def test_emd_permutation_and_gradient_reside_on_gpu(patched_conn_types):
     assert reg._group_order.read_value().device.endswith("GPU:0")
     assert gradient.device.endswith("GPU:0")
     np.testing.assert_array_equal(gradient, np.full(4, 0.25, dtype=np.float32))
+
+
+def test_default_grouping_without_cached_edges_uses_adaptor_endpoints(monkeypatch):
+    """The compact layout drops ``synapses`` after the cell is built; default EMD groups are unchanged."""
+    from types import SimpleNamespace
+
+    rng = np.random.default_rng(4)
+    n, edges, delays = 12, 200, 3
+    pops = np.array(["e4Rorb", "i4Pvalb", "i23Sst", "e5ET"])[rng.integers(0, 4, n)]
+    monkeypatch.setattr(wr.loss_utils, "get_pop_names", lambda network, data_dir='': pops)
+    target, source = rng.integers(0, n, edges), rng.integers(0, n, edges)
+    delay = rng.integers(0, delays, edges)
+    cached = {"n_nodes": n, "synapses": {"indices": np.column_stack((target, source + delay * n))}}
+    adaptor = SimpleNamespace(_target_tf_ids=target.astype(np.uint32), _source_tf_ids=source.astype(np.uint32),
+                              node_attribute_values=lambda columns: {})
+    expected = wr._connection_type_ids(cached)
+    np.testing.assert_array_equal(
+        wr._connection_type_ids({"n_nodes": n}, endpoints=(adaptor._target_tf_ids, adaptor._source_tf_ids)),
+        expected)
+
+    weights = rng.normal(size=edges).astype(np.float32)
+    built = SimpleNamespace(cell=_FakeCell(weights), recurrent_network={"n_nodes": n},
+                            _recurrent_networks={"v1": adaptor})
+    reference = SimpleNamespace(cell=_FakeCell(weights), recurrent_network=cached)
+    emd, expected_emd = (EMDWeightRegularization(rnn=rnn, cost=1.0) for rnn in (built, reference))
+    assert emd._n_groups == expected_emd._n_groups == len(np.unique(expected))
+    np.testing.assert_array_equal(emd.canonical_group_order(), expected_emd.canonical_group_order())
+    np.testing.assert_array_equal(emd._sorted_initial_values.numpy(), expected_emd._sorted_initial_values.numpy())

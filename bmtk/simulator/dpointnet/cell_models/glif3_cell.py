@@ -1231,6 +1231,9 @@ class GLIF3Cell(tf.keras.layers.Layer):
         if recurrent_layout not in ("standard", "compact"):
             raise ValueError('recurrent_layout must be "standard" or "compact".')
         self._compact_training = recurrent_layout == "compact"
+        if self._compact_training:
+            # Compact projections carry no tape gradient; other routes would drop the weight credit.
+            self.direct_route_gradients_only = True
         validate_bool_option(_canonical_gradient_boundary, "_canonical_gradient_boundary")
         from .nest_dynamics import resolve_hard_reset_options
 
@@ -2376,6 +2379,11 @@ class GLIF3Cell(tf.keras.layers.Layer):
             ).astype(np.float32)
             input_trainable = input_options.get("trainable", False)
             if self._csr_master_weights:
+                if input_type == "current" and self._compact_training:
+                    raise ValueError(
+                        f'recurrent_layout="compact" requires spike or count inputs; input {input_name!r} '
+                        "uses the continuous current projection (input_type=\"current\"). Use "
+                        "recurrent_layout=\"standard\" with use_csr_master_weights=False for current inputs.")
                 if input_type == "current":
                     raise ValueError("use_csr_master_weights=True requires spike or count inputs; set use_csr_master_weights=False for current inputs.")
                 from ..csr_master import CsrMasterLayout, canonical_checkpoint

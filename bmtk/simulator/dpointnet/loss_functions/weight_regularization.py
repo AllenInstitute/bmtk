@@ -99,7 +99,7 @@ def attribute_group_keys(adaptor, group_by, edges):
     return keys
 
 
-def _connection_type_ids(network, data_dir=''):
+def _connection_type_ids(network, data_dir='', endpoints=None):
     """Per-synapse connection-type id, replicating other_v1_utils.connection_type_ids.
 
     A connection type is the (pre cell type, post cell type) pair. The returned array is
@@ -109,10 +109,13 @@ def _connection_type_ids(network, data_dir=''):
     cell_types = np.array([loss_utils.pop_name_to_cell_type(p) for p in pop_names])
     _, pop_ids_cells = np.unique(cell_types, return_inverse=True)
 
-    indices = np.asarray(network['synapses']['indices'])
-    n_nodes = network['n_nodes']
-    pre_cells = indices[:, 0]
-    post_cells = indices[:, 1] % n_nodes
+    if endpoints is None:
+        indices = np.asarray(network['synapses']['indices'])
+        pre_cells = indices[:, 0]
+        post_cells = indices[:, 1] % network['n_nodes']
+    else:
+        # (target, source) of each canonical edge, as the compact layout's network adaptor keeps them.
+        pre_cells, post_cells = (np.asarray(ids, dtype=np.int64) for ids in endpoints)
 
     pop_ids_synapses = pop_ids_cells[pre_cells] * 1000 + pop_ids_cells[post_cells]
     _, connection_type_ids = np.unique(pop_ids_synapses, return_inverse=True)
@@ -354,9 +357,16 @@ class EMDWeightRegularization(StreamingSpikeLoss):
             initial_value_np = self._weights.numpy().astype(np.float32).copy()
 
         if self._group_by is None:
-            group_ids = _connection_type_ids(self._network, data_dir=data_dir).astype(
-                np.int64, copy=False
-            )
+            arguments = {}
+            if "synapses" not in self._network and getattr(rnn, "_recurrent_networks", None):
+                # The compact layout drops the cached edge arrays once the cell is built.
+                from .grouped_rate_cdf import recurrent_network_adaptor
+
+                adaptor = recurrent_network_adaptor(rnn)
+                arguments["endpoints"] = (adaptor._target_tf_ids, adaptor._source_tf_ids)
+            group_ids = _connection_type_ids(
+                self._network, data_dir=data_dir, **arguments
+            ).astype(np.int64, copy=False)
         else:
             from .grouped_rate_cdf import recurrent_network_adaptor
 
@@ -420,7 +430,7 @@ class EMDWeightRegularization(StreamingSpikeLoss):
         device memory holds one group's temporaries instead of several edge-sized arrays. The
         value and the per-edge derivative equal the default ``per_group`` EMD; the gradient is
         written in place into the direct recorded adjoint's weight-gradient variable
-        (:meth:`register_compact_gradient`), so the loss itself is not differentiated by the tape.
+        (:meth:`compact_weight_gradient`), so the loss itself is not differentiated by the tape.
         """
         if self.sort_strategy != "per_group":
             raise ValueError('The compact training layout supports sort_strategy="per_group".')
@@ -483,11 +493,22 @@ class EMDWeightRegularization(StreamingSpikeLoss):
 
         return self._compact_groups(body, (tf.constant(0, tf.int64),))[0]
 
+    def compact_weight_gradient(self):
+        """``(variable, add)`` in-place gradient addend on the compact layout, else ``None``."""
+        if not getattr(self, "_compact", False):
+            return None
+        return self._weights, self.compact_add_gradient
+
     def register_compact_gradient(self, runner):
-        """Have the direct recorded adjoint ``runner`` add this loss's gradient in place."""
-        if not self._compact:
+        """Check that the direct recorded adjoint ``runner`` can add this loss's gradient in place.
+
+        The training engine passes the addend to each runner call (or computes it alone) whose
+        objective includes this loss.
+        """
+        addend = self.compact_weight_gradient()
+        if addend is None:
             return False
-        runner.add_weight_gradient(self._weights, self.compact_add_gradient)
+        runner.check_weight_gradients((addend,))
         self._compact_registered = True
         return True
 
