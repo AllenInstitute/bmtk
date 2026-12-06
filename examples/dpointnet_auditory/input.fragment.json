@@ -1,0 +1,19 @@
+{
+  "inputs": {
+    "audio": {
+      "node_set": "aud_input",
+      "input": "spikes",
+      "module": "auditory_generator",
+      "stimuli": ["sentence.npz"],
+      "filters_file": "filters.json",
+      "kernel_duration_ms": 3000,
+      "seed": 42,
+      "shuffle": false,
+      "cache_rates": true,
+      "count_spikes": false,
+      "differentiable_projection": false,
+      "window_starts": [0],
+      "filter_batch_size": 16
+    }
+  }
+}
