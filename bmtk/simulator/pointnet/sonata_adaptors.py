@@ -319,13 +319,13 @@ class PointEdgeAdaptor(EdgeAdaptor):
                                'trg_nids': edge_group.trg_node_ids})
 
         if 'nsyns' in edge_group.columns:
-            tmp_df['nsyns'] = edge_group.get_dataset('nsyns')
+            tmp_df['nsyns'] = edge_group.get_values('nsyns')
 
         if 'syn_weight' in edge_group.columns:
-            tmp_df['syn_weight'] = edge_group.get_dataset('syn_weight')
+            tmp_df['syn_weight'] = edge_group.get_values('syn_weight')
 
         if 'delay' in edge_group.columns:
-            tmp_df['delay'] = edge_group.get_dataset('delay')
+            tmp_df['delay'] = edge_group.get_values('delay')
 
         #for et_id, grp_vals in tmp_df.groupby('etid'):
         #    src_ids[et_id] = np.array(grp_vals['src_nids'])
