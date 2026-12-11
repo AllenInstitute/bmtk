@@ -38,6 +38,7 @@ except ImportError as ie:
 
 from .utilities import convert_tmin_tmax_framerate_to_trange
 from .linearfilter import SpatioTemporalFilter, SpectroTemporalFilter
+from .transferfunction import evaluate_scalar_samples
 
 class KernelCursor(object):
     """A class that takes care of the convolution of the (non-separable) spatial-temporal linear filter with the move.
@@ -275,7 +276,7 @@ class SeparableLNUnitCursor(SeparableSpatioTemporalFilterCursor):
     def evaluate(self, downsample=1):
         assert(downsample == 1)
         t, y = super(SeparableLNUnitCursor, self).evaluate()
-        return t, [self.lnunit.transfer_function(yi) for yi in y]
+        return t, evaluate_scalar_samples(self.lnunit.transfer_function, y)
 
 
 class SeparableMultiLNUnitCursor(object):
