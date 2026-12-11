@@ -45,11 +45,7 @@ class Kernel1D(object):
 
         if reverse:
             self.t_range = -np.array(t_range)[::-1]
-
-            t_inds_tmp = inds_to_keep[0]
-            max_t_ind = t_inds_tmp.max()
-            reversed_t_inds = max_t_ind - t_inds_tmp
-            self.t_inds = reversed_t_inds - max_t_ind - 1  # Had an off by one error here should be "- 1" nhc 14 Apr '17 change made in cursor evalutiate too
+            self.t_inds = -inds_to_keep[0] - 1
 
         else:
             self.t_range = np.array(t_range)
@@ -103,10 +99,9 @@ class Kernel1D(object):
         data[self.t_inds] = self.kernel
 
         if truncate_t:
-            ind_min = np.where(np.abs(data) > 0)[0].min()
-            return data[ind_min:]
-        else:
-            return data
+            nonzero = np.flatnonzero(np.abs(data) > 0)
+            if nonzero.size:
+                return data[nonzero[0]:]
 
         return data
 
