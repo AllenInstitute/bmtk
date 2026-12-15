@@ -102,12 +102,13 @@ Measured results
 Twelve-area cortex subset (458,177 neurons, 155,835,964 recurrent edges), FP32,
 batch 1, 1500 steps, one V100-SXM2-32GB: three updates and validation equal the
 packaged four-rank neuron-partitioned reference within 1e-7 relative; the
-streamed SONATA export is identical to the DataFrame export. In a paired
-comparison on the same node (two repetitions per arm, steps 2-3), the standard
-layout took 14.5 s per update with a 12.2-12.7 GiB TensorFlow peak and the compact
-layout 24.9 s with a 2.6-2.7 GiB peak: about 1.7x slower for 4.6x less GPU memory.
-EMD and the host-slot Adam step take about 5% and 2% of a compact update; the rest
-is the 1500-step forward and reverse rollout.
+streamed SONATA export is identical to the DataFrame export. On one V100 the
+standard layout takes 10.4 s per update with a 12.2 GiB TensorFlow peak and the
+compact layout 13.2 s with a 2.7 GiB peak: about 1.3x slower for 4.6x less GPU
+memory. Most of the compact update is the reverse credit pass over every edge
+(7.7 s of GPU time, against 6.4 s for the standard kernel); the forward currents take
+1.5 s (0.2 s standard), record offload transfers 1.1 s, and EMD and the host-slot Adam
+step about 1.8 s together.
 
 Whole cortex (9,319,178 neurons, 8,492,400,799 recurrent and 93,191,780 background
 edges), same recipe, one H200 NVL, one process: setup 5.0 h, updates 365-411 s,
@@ -115,9 +116,11 @@ TensorFlow peak 109.9 GiB (fixed 138000 MiB pool), host peak 1.18 TiB, SONATA ex
 of all edges 69 min. For comparison, a four-H200 neuron-partitioned run of the same
 network took about 146 s per update.
 
-Compact training trades speed for memory: its kernels are simple row-parallel
-gathers and scatters, not the routed joint sweep of the standard layout. Prefer
-the standard layout, or neuron partitioning across GPUs, whenever the network fits.
+Compact training trades speed for memory: its forward pass walks each spiking row
+with one warp and adds into global (target, synapse type) sums, instead of the
+standard layout's routed shared-memory sweep, whose per-edge routing tables it does
+not store. Prefer the standard layout, or neuron partitioning across GPUs, whenever
+the network fits.
 
 Implementation notes
 --------------------

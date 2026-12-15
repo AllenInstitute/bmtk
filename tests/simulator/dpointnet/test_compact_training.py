@@ -577,7 +577,7 @@ def test_compact_connectivity_tables_are_device_variables_built_without_device_c
 @pytest.mark.skipif(not tf.config.list_logical_devices("GPU"), reason="needs a GPU")
 def test_copy_free_reads_keep_dense_reads_from_copying_the_master():
     """ResourceGather makes a variable copy-on-read, so a later dense read (tf.custom_gradient reads
-    its variables) copies it whole; the compact gather, host reads and host-slot ChunkedAdam do not."""
+    its variables) copies it whole; the compact gather, host reads and ChunkedAdam do not."""
     from bmtk.simulator.dpointnet import compact_training
     from bmtk.simulator.dpointnet.optimizers import ChunkedAdam
 
@@ -600,6 +600,7 @@ def test_copy_free_reads_keep_dense_reads_from_copying_the_master():
         gradient = tf.fill([n], 0.5)
     ops.resource_gather(master, [0, 5])
     np.testing.assert_array_equal(compact_training.host_values(master, chunk=1 << 26)[:3], [1.0, 1.0, 1.0])
-    optimizer = ChunkedAdam(learning_rate=0.1, update_chunk_size=1 << 24, host_slots=True)
-    tf.function(lambda: optimizer.apply_gradients([(gradient, master)]))()
-    assert dense_read_extra(master.value) < 0.05
+    for host_slots in (True, False):
+        optimizer = ChunkedAdam(learning_rate=0.1, update_chunk_size=1 << 24, host_slots=host_slots)
+        tf.function(lambda: optimizer.apply_gradients([(gradient, master)]))()
+        assert dense_read_extra(master.value) < 0.05, host_slots

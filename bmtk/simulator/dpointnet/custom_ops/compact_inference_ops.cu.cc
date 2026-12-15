@@ -7,32 +7,77 @@
 using namespace tensorflow;
 using GPUDevice = Eigen::GpuDevice;
 
+// One warp per 32 consecutive (sample, delayed-source row) items: a ballot finds the spiking
+// items and the whole warp walks each spiking row's edges (coalesced), adding spike * weight
+// into the FP32 (target, synapse type) pair sums with one atomic per edge.
 template <typename T>
-__global__ void CompactProject(const T* spikes, const int64_t* ptr,
-    const uint32_t* targets, const T* weights, const T* basis,
-    int64_t rows, int64_t batch, int64_t neurons, int64_t types, int64_t bases, int64_t edges,
-    float* out) {
+__global__ void CompactPairCurrents(const T* spikes, const int64_t* ptr, const uint32_t* targets,
+    const T* weights, int64_t rows, int64_t batch, int64_t pairs, int64_t edges, float* sums) {
   // Connectivity is validated on the host when the cell is built. Out-of-range rows or
   // targets in directly supplied tensors are skipped so no access leaves the buffers.
-  const uint64_t packed_limit = static_cast<uint64_t>(neurons) * types;
-  for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       index < rows * batch; index += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-    const float spike = static_cast<float>(spikes[index]);
-    if (spike == 0.0f) continue;
-    const int64_t row = index % rows, slot = index / rows;
-    const int64_t begin = ptr[row], end = ptr[row + 1];
-    if (begin < 0 || begin > end || end > edges) continue;
-    for (int64_t edge = begin; edge < end; ++edge) {
-      if (targets[edge] >= packed_limit) continue;
-      const int64_t target = targets[edge] / types, type = targets[edge] % types;
-      for (int64_t receptor = 0; receptor < bases; ++receptor) {
-        const float factor = static_cast<float>(basis[type * bases + receptor]);
-        if (factor != 0.0f)
-          atomicAdd(out + (slot * neurons + target) * bases + receptor,
-              spike * static_cast<float>(weights[edge]) * factor);
+  const int lane = threadIdx.x & 31;
+  const int64_t total = rows * batch;
+  const int64_t stride = ((static_cast<int64_t>(blockDim.x) * gridDim.x) >> 5) * 32;
+  for (int64_t base = ((static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5) * 32;
+       base < total; base += stride) {
+    const int64_t index = base + lane;
+    const float spike = index < total ? static_cast<float>(spikes[index]) : 0.0f;
+    unsigned active = __ballot_sync(0xffffffffu, spike != 0.0f);
+    while (active) {
+      const int source = __ffs(active) - 1;
+      active &= active - 1;
+      const float amplitude = __shfl_sync(0xffffffffu, spike, source);
+      const int64_t item = base + source, row = item % rows, slot = item / rows;
+      const int64_t begin = ptr[row], end = ptr[row + 1];
+      if (begin < 0 || begin > end || end > edges) continue;
+      float* out = sums + slot * pairs;
+      for (int64_t edge = begin + lane; edge < end; edge += 32) {
+        const uint32_t pair = targets[edge];
+        if (pair < static_cast<uint64_t>(pairs))
+          atomicAdd(out + pair, amplitude * static_cast<float>(weights[edge]));
       }
     }
   }
+}
+
+// currents[(sample * neurons + target) * bases + r] = sum over types of
+// pair_sums[(sample * neurons + target) * types + type] * basis[type, r].
+template <typename T>
+__global__ void CompactPairProject(const float* sums, const T* basis, int64_t outputs,
+    int64_t types, int64_t bases, float* currents) {
+  for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < outputs; index += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int64_t receptor = index % bases;
+    const float* pair = sums + (index / bases) * types;
+    float total = 0.0f;
+    for (int64_t type = 0; type < types; ++type) {
+      const float factor = static_cast<float>(basis[type * bases + receptor]);
+      if (factor != 0.0f) total += pair[type] * factor;
+    }
+    currents[index] = total;
+  }
+}
+
+// FP32 [batch * neurons, bases] currents of one compact population (every entry written).
+template <typename T>
+absl::Status LaunchCompactCurrents(OpKernelContext* c, const GPUDevice& device, const T* spikes,
+    const int64_t* ptr, const uint32_t* targets, const T* weights, const T* basis, int64_t rows,
+    int64_t batch, int64_t neurons, int64_t types, int64_t bases, int64_t edges, float* currents) {
+  const int64_t pairs = neurons * types, outputs = batch * neurons * bases;
+  if (outputs == 0) return absl::OkStatus();
+  Tensor pair_sums;
+  TF_RETURN_IF_ERROR(c->allocate_temp(DT_FLOAT, TensorShape({batch * pairs}), &pair_sums));
+  float* sums = pair_sums.flat<float>().data();
+  if (cudaMemsetAsync(sums, 0, batch * pairs * sizeof(float), device.stream()) != cudaSuccess)
+    return errors::Internal("Compact pair-current reset failed.");
+  const int64_t warps = (rows * batch + 31) / 32;
+  if (warps > 0)
+    TF_RETURN_IF_ERROR(GpuLaunchKernel(CompactPairCurrents<T>,
+        static_cast<int>(std::min<int64_t>((warps + 7) / 8, 1 << 20)), 256, 0, device.stream(),
+        spikes, ptr, targets, weights, rows, batch, pairs, edges, sums));
+  return GpuLaunchKernel(CompactPairProject<T>,
+      static_cast<int>(std::min<int64_t>((outputs + 255) / 256, 65535)), 256, 0, device.stream(),
+      sums, basis, outputs, types, bases, currents);
 }
 
 template <typename T>
@@ -57,16 +102,10 @@ class CompactInferenceGPU : public OpKernel {
     Tensor accumulator;
     OP_REQUIRES_OK(c, c->allocate_temp(DT_FLOAT, out->shape(), &accumulator));
     auto device = c->eigen_device<GPUDevice>();
-    accumulator.flat<float>().device(device) = accumulator.flat<float>().constant(0);
-    const int64_t work = spikes.NumElements();
-    if (work > 0) {
-      const int blocks = static_cast<int>(std::min<int64_t>((work + 255) / 256, 4096));
-      OP_REQUIRES_OK(c, GpuLaunchKernel(CompactProject<T>, blocks, 256, 0, device.stream(),
-          spikes.flat<T>().data(), ptr.flat<int64_t>().data(), targets.flat<uint32>().data(),
-          weights.flat<T>().data(), basis.flat<T>().data(), spikes.dim_size(1),
-          spikes.dim_size(0), neurons_, basis.dim_size(0), basis.dim_size(1),
-          weights.NumElements(), accumulator.flat<float>().data()));
-    }
+    OP_REQUIRES_OK(c, LaunchCompactCurrents<T>(c, device, spikes.flat<T>().data(),
+        ptr.flat<int64_t>().data(), targets.flat<uint32>().data(), weights.flat<T>().data(),
+        basis.flat<T>().data(), spikes.dim_size(1), spikes.dim_size(0), neurons_,
+        basis.dim_size(0), basis.dim_size(1), weights.NumElements(), accumulator.flat<float>().data()));
     out->flat<T>().device(device) = accumulator.flat<float>().cast<T>();
   }
  private:
@@ -147,6 +186,21 @@ __global__ void CompactReverseRows(const T* spikes, const int64_t* ptr, const ui
   }
 }
 
+// Samples per chunk follow the batch: an 8-wide chunk at batch 1 costs eight warp reductions
+// and eight-wide register arrays per row for one useful sample.
+template <typename T>
+absl::Status LaunchReverseRows(const GPUDevice& device, int blocks, const T* spikes, const int64_t* ptr,
+    const uint32_t* targets, const float* weights, const float* projected, const T* scale, int64_t rows,
+    int64_t batch, int64_t pairs, int64_t edges, T* spike_grad, float* weight_grad) {
+#define COMPACT_REVERSE(K) GpuLaunchKernel(CompactReverseRows<T, K>, blocks, 256, 0, device.stream(), \
+    spikes, ptr, targets, weights, projected, scale, rows, batch, pairs, edges, spike_grad, weight_grad)
+  if (batch <= 1) return COMPACT_REVERSE(1);
+  if (batch <= 2) return COMPACT_REVERSE(2);
+  if (batch <= 4) return COMPACT_REVERSE(4);
+  return COMPACT_REVERSE(8);
+#undef COMPACT_REVERSE
+}
+
 template <typename T>
 class CompactTrainingReverseGPU : public OpKernel {
  public:
@@ -194,7 +248,7 @@ class CompactTrainingReverseGPU : public OpKernel {
         projected.flat<float>().data()));
     const int64_t warps_needed = rows;
     const int blocks = static_cast<int>(std::min<int64_t>((warps_needed + 7) / 8, 1 << 20));
-    OP_REQUIRES_OK(c, GpuLaunchKernel(CompactReverseRows<T, 8>, blocks, 256, 0, device.stream(),
+    OP_REQUIRES_OK(c, LaunchReverseRows<T>(device, blocks,
         spikes.flat<T>().data(), ptr.flat<int64_t>().data(), targets.flat<uint32>().data(),
         weights.flat<float>().data(), projected.flat<float>().data(), scale.flat<T>().data(),
         rows, batch, pairs, edges, spike_grad->flat<T>().data(), accumulated));
@@ -273,14 +327,10 @@ class CompactTrainingCurrentsResourceGPU : public OpKernel {
     Tensor* out;
     OP_REQUIRES_OK(c, c->allocate_output(0, {spikes.dim_size(0) * neurons_, basis.dim_size(1)}, &out));
     auto device = c->eigen_device<GPUDevice>();
-    out->flat<float>().device(device) = out->flat<float>().constant(0.0f);
-    const int64_t work = spikes.NumElements();
-    if (work == 0) return;
-    OP_REQUIRES_OK(c, GpuLaunchKernel(CompactProject<float>, Blocks(work, 4096), 256, 0, device.stream(),
-        spikes.flat<float>().data(), ptr.flat<int64_t>().data(), targets.flat<uint32>().data(),
-        var->tensor()->flat<float>().data(), basis.flat<float>().data(), spikes.dim_size(1),
-        spikes.dim_size(0), neurons_, basis.dim_size(0), basis.dim_size(1), edges_,
-        out->flat<float>().data()));
+    OP_REQUIRES_OK(c, LaunchCompactCurrents<float>(c, device, spikes.flat<float>().data(),
+        ptr.flat<int64_t>().data(), targets.flat<uint32>().data(), var->tensor()->flat<float>().data(),
+        basis.flat<float>().data(), spikes.dim_size(1), spikes.dim_size(0), neurons_, basis.dim_size(0),
+        basis.dim_size(1), edges_, out->flat<float>().data()));
   }
  private:
   int64_t neurons_, edges_;
@@ -329,7 +379,7 @@ class CompactTrainingReverseResourceGPU : public OpKernel {
     OP_REQUIRES_OK(c, GpuLaunchKernel(CompactProjectGradient<float>, Blocks(batch * pairs, 65535), 256, 0,
         device.stream(), grad.flat<float>().data(), basis.flat<float>().data(), batch, neurons_, types, bases,
         projected.flat<float>().data()));
-    OP_REQUIRES_OK(c, GpuLaunchKernel(CompactReverseRows<float, 8>, Blocks(rows * 32), 256, 0, device.stream(),
+    OP_REQUIRES_OK(c, LaunchReverseRows<float>(device, Blocks(rows * 32),
         spikes.flat<float>().data(), ptr.flat<int64_t>().data(), targets.flat<uint32>().data(),
         weights_var->tensor()->flat<float>().data(), projected.flat<float>().data(), scale.flat<float>().data(),
         rows, batch, pairs, edges_, spike_grad->flat<float>().data(), accumulated));
