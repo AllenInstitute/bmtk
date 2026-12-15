@@ -171,6 +171,42 @@ def test_resource_ops_match_tensor_ops_and_oracle(device, batch, rows):
     np.testing.assert_array_equal(weights.numpy(), case["weights"])
 
 
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("batch", [1, 3])
+def test_long_spiking_rows_match_oracle(device, batch):
+    """Rows of thousands of edges (a background input's fan-out) are split into queued chunks
+    on the GPU; currents, credit and weight gradients still equal the FP64 oracle."""
+    from bmtk.simulator.dpointnet import compact_training
+
+    rng = np.random.default_rng(31)
+    neurons, types, bases, rows = 300, 3, 4, 6
+    lengths = np.array([0, 4500, 1024, 1025, 2049, 17])
+    row_of_edge = np.repeat(np.arange(rows), lengths)
+    row_ptr = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+    target = rng.integers(0, neurons, len(row_of_edge))
+    kind = rng.integers(0, types, len(row_of_edge))
+    case = dict(spikes=(rng.random((batch, rows)) < 0.8).astype(np.float32), row_of_edge=row_of_edge,
+                target=target, kind=kind, weights=rng.normal(size=len(row_of_edge)).astype(np.float32),
+                basis=rng.normal(size=(types, bases)).astype(np.float32), neurons=neurons)
+    case["spikes"][:, 1:5] = 1.0
+    grad = rng.normal(size=(batch * neurons, bases)).astype(np.float32)
+    connectivity = {"row_ptr": tf.constant(row_ptr), "targets": tf.constant((target * types + kind).astype(np.uint32)),
+                    "n_post": neurons, "n_edges": len(row_of_edge)}
+    with tf.device(device):
+        weights = tf.Variable(case["weights"])
+        gradient = compact_training.new_gradient_variable("g")
+        compact_training.zero(gradient, len(row_of_edge))
+        currents = compact_training.currents(tf.constant(case["spikes"]), connectivity, weights, case["basis"])
+        credit = compact_training.reverse(tf.constant(case["spikes"]), tf.constant(grad), connectivity, weights,
+                                          case["basis"], tf.constant(1.0), gradient)
+    np.testing.assert_allclose(currents.numpy(), _forward_oracle(case), rtol=2e-5, atol=2e-4)
+    expected_credit, expected_weights = _oracle(case["spikes"], row_of_edge, target, kind, case["weights"],
+                                                case["basis"], grad, 1.0, np.zeros(len(row_of_edge), np.float32),
+                                                neurons)
+    np.testing.assert_allclose(credit.numpy(), expected_credit, rtol=2e-5, atol=2e-4)
+    np.testing.assert_allclose(gradient.numpy(), expected_weights, rtol=2e-5, atol=2e-4)
+
+
 def test_resource_scatter_add_accumulates_repeated_rows():
     from bmtk.simulator.dpointnet import compact_training
 

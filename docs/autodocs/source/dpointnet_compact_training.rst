@@ -104,11 +104,11 @@ batch 1, 1500 steps, one V100-SXM2-32GB: three updates and validation equal the
 packaged four-rank neuron-partitioned reference within 1e-7 relative; the
 streamed SONATA export is identical to the DataFrame export. On one V100 the
 standard layout takes 10.4 s per update with a 12.2 GiB TensorFlow peak and the
-compact layout 13.2 s with a 2.7 GiB peak: about 1.3x slower for 4.6x less GPU
-memory. Most of the compact update is the reverse credit pass over every edge
-(7.7 s of GPU time, against 6.4 s for the standard kernel); the forward currents take
-1.5 s (0.2 s standard), record offload transfers 1.1 s, and EMD and the host-slot Adam
-step about 1.8 s together.
+compact recipe above 12.2 s with a 2.7 GiB peak: about 1.2x slower for 4.5x less GPU
+memory. With device Adam slots and no record offload, as in the standard run, the
+compact layout takes 11.5 s with a 6.7 GiB peak. Most of a compact update is the
+reverse pass over every edge (7.7 s of GPU time, against 7.1 s for the standard credit
+and weight-gradient kernels); the forward currents take 0.5 s (0.2 s standard).
 
 Whole cortex (9,319,178 neurons, 8,492,400,799 recurrent and 93,191,780 background
 edges), same recipe, one H200 NVL, one process: setup 5.0 h, updates 365-411 s,
@@ -117,9 +117,9 @@ of all edges 69 min. For comparison, a four-H200 neuron-partitioned run of the s
 network took about 146 s per update.
 
 Compact training trades speed for memory: its forward pass walks each spiking row
-with one warp and adds into global (target, synapse type) sums, instead of the
-standard layout's routed shared-memory sweep, whose per-edge routing tables it does
-not store. Prefer the standard layout, or neuron partitioning across GPUs, whenever
+with whole warps (rows longer than 1024 edges are split across warps) and adds into
+global (target, synapse type) sums, instead of the standard layout's routed
+shared-memory sweep, whose per-edge routing tables it does not store. Prefer the standard layout, or neuron partitioning across GPUs, whenever
 the network fits.
 
 Implementation notes
