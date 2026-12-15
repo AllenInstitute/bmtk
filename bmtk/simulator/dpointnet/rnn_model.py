@@ -27,6 +27,28 @@ from .weights import ModelWeights
 from .data_iterator import DataIterator
 
 
+def local_replica_values(values, strategy):
+    """Replace distributed leaves (e.g. per-device LGN spikes) with their local tensor.
+
+    The inference extractor runs outside ``strategy.run`` and the inference batch,
+    initial state and results are sized for one replica, so only a single local replica
+    is supported.
+    """
+    def local(value):
+        if not isinstance(value, tf.distribute.DistributedValues):
+            return value
+        parts = strategy.experimental_local_results(value)
+        if len(parts) != 1:
+            raise ValueError(
+                f"Inference received inputs distributed over {len(parts)} replicas, but "
+                "run_inference supports one replica. Make one GPU visible (for example "
+                "CUDA_VISIBLE_DEVICES=0) or run one process per GPU."
+            )
+        return parts[0]
+
+    return tf.nest.map_structure(local, values)
+
+
 class Inference:
     def __init__(self, rnn, name='inference', batch_size=None, seq_len=None):
         self.rnn = rnn
@@ -1029,11 +1051,13 @@ class RNN:
 
         # elif isinstance(spikes, (list, tuple)):
         #     spikes = tf.concat(spikes, axis=2)
+        spikes = local_replica_values(spikes, getattr(self, "strategy", None))
 
         # Fetch model init state
         if initial_state is None:
             if inference_obj is not None:
                 initial_state = inference_obj.get_initial_state()
+        initial_state = local_replica_values(initial_state, getattr(self, "strategy", None))
         if initial_state is None:
             # No configured initializer: the zero state of the spikes' batch.
             shape = getattr(spikes, "shape", None)

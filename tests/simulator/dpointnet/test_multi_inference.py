@@ -205,3 +205,69 @@ def test_run_inference_zero_state_follows_supplied_spike_batch():
     with pytest.raises(_Stop):
         RNN.run_inference(fake, spikes=tf.zeros([3, 5, 2]))
     assert seen["batch"] == 3
+
+
+def _fake_inference_rnn(strategy, inference, seen):
+    import tensorflow as tf
+
+    class _Stop(Exception):
+        pass
+
+    def run_extractor(spikes, initial_state):
+        seen["spikes"] = spikes
+        seen["initial_state"] = initial_state
+        raise _Stop
+
+    cell = SimpleNamespace(zero_state=lambda batch, dtype: (tf.zeros([batch, 4], dtype),))
+    fake = SimpleNamespace(
+        _model_built=True, batch_size=1, dtype=tf.float32, run_extractor=run_extractor,
+        _select_inference=lambda inference_name: inference, cell=cell, _cell=cell,
+        strategy=strategy,
+    )
+    return fake, _Stop
+
+
+def test_run_inference_unwraps_single_replica_distributed_inputs():
+    # Config inference with per-device LGN generation yields one-replica PerReplica
+    # spikes, which the extractor model (called outside strategy.run) rejects.
+    import tensorflow as tf
+
+    strategy = tf.distribute.MirroredStrategy(["/cpu:0"])
+    spikes = strategy.experimental_distribute_values_from_function(
+        lambda context: tf.ones([3, 5, 2], tf.bool)
+    )
+    state = strategy.experimental_distribute_values_from_function(
+        lambda context: tf.fill([3, 4], 2.0)
+    )
+    assert isinstance(spikes, tf.distribute.DistributedValues)
+
+    for initial_state, expected in (((state, tf.zeros([3, 1])), 2.0), (None, 0.0)):
+        seen = {}
+        inference = SimpleNamespace(
+            get_initial_state=lambda: initial_state, effective_batch_size=3,
+            effective_seq_len=5, data_itr=SimpleNamespace(next_spikes=lambda: (spikes, [])),
+        )
+        fake, stop = _fake_inference_rnn(strategy, inference, seen)
+        with pytest.raises(stop):
+            RNN.run_inference(fake)
+
+        assert isinstance(seen["spikes"], tf.Tensor)
+        assert seen["spikes"].shape == (3, 5, 2)
+        leaves = tf.nest.flatten(seen["initial_state"])
+        assert all(isinstance(leaf, tf.Tensor) for leaf in leaves)
+        assert leaves[0].shape == (3, 4)
+        assert float(leaves[0][0, 0]) == expected
+
+
+def test_run_inference_rejects_multi_replica_distributed_inputs():
+    import tensorflow as tf
+    from tensorflow.python.distribute.values import PerReplica
+
+    spikes = PerReplica((tf.ones([1, 5, 2]), tf.ones([1, 5, 2])))
+    strategy = SimpleNamespace(experimental_local_results=lambda value: value.values)
+    inference = SimpleNamespace(
+        get_initial_state=lambda: None, effective_batch_size=1, effective_seq_len=5,
+    )
+    fake, _ = _fake_inference_rnn(strategy, inference, {})
+    with pytest.raises(ValueError, match="distributed over 2 replicas"):
+        RNN.run_inference(fake, spikes=spikes)
