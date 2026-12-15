@@ -341,39 +341,21 @@ class EdgeGroup(Group):
         self._parent_indicies_built = True
 
     def to_dataframe(self):
-        self.build_indicies()
-
-        # Build a dataframe of group properties
-        # TODO: Include dynamics_params?
-        properties_df = pd.DataFrame()
+        property_indices = self._get_parent_ds(self.parent.group_index_ds)
+        columns = {'edge_type_id': self.edge_type_ids, 'source_node_id': self.src_node_ids,
+                   'target_node_id': self.trg_node_ids}
         for col in self._group_columns:
+            values = np.asarray(self.get_dataset(col.name))[property_indices]
             if col.dimension > 1:
-                for i in range(col.dimension):
-                    # TODO: see if column name exists in the attributes
-                    col_name = '{}.{}'.format(col.name, i)
-                    properties_df[col_name] = pd.Series(self._h5_group[col.name][:, i])
+                for index in range(col.dimension):
+                    columns['{}.{}'.format(col.name, index)] = values[:, index]
             else:
-                properties_df[col.name] = pd.Series(self._h5_group[col.name])
+                columns[col.name] = values
+        edges = pd.DataFrame(columns)
 
-        # Build a dataframe of parent node
-        root_df = pd.DataFrame()
-        root_df['edge_type_id'] = pd.Series(self.edge_type_ids)
-        root_df['source_node_id'] = pd.Series(self.src_node_ids)
-        root_df['target_node_id'] = pd.Series(self.trg_node_ids)
-        root_df['edge_group_index'] = pd.Series(self._parent.group_indicies(self.group_id, as_list=True))  # pivot col
-
-        # merge group props df with parent df
-        results_df = root_df.merge(properties_df, how='left', left_on='edge_group_index', right_index=True)
-        results_df = results_df.drop('edge_group_index', axis=1)
-
-        # Build node_types dataframe and merge
-        edge_types_df = self._parent.edge_types_table.to_dataframe()
-        # remove properties that exist in the group
-        edge_types_cols = [c.name for c in self._parent.edge_types_table.columns if c not in self._group_columns]
-        edge_types_df = edge_types_df[edge_types_cols]
-
-        # TODO: consider caching these results
-        return results_df.merge(edge_types_df, how='left', left_on='edge_type_id', right_index=True)
+        edge_types = self._parent.edge_types_table
+        columns = [col.name for col in edge_types.columns if col not in self._group_columns]
+        return edges.merge(edge_types.to_dataframe()[columns], how='left', left_on='edge_type_id', right_index=True)
 
     def _get_parent_ds(self, parent_ds):
         self.build_indicies()
@@ -400,23 +382,10 @@ class EdgeGroup(Group):
         return self._get_parent_ds(self.parent._type_id_ds)
 
     def get_values(self, property_name, all_rows=False):
-        # TODO: Need to take into account if property_name is in the edge-types
-        if property_name not in self.columns:
-            raise KeyError
-
+        values = np.asarray(self.get_dataset(property_name))
         if all_rows:
-            return np.array(self._h5_group[property_name])
-        else:
-            self.build_indicies()
-            # Go through all ranges and build the return list
-            dataset = self._h5_group[property_name]
-            return_list = np.empty(self._indicies_count, self._h5_group[property_name].dtype)
-            i = 0
-            for r_beg, r_end in self._parent_indicies:
-                r_len = r_end - r_beg
-                return_list[i:(i+r_len)] = dataset[r_beg:r_end]
-                i += r_len
-            return return_list
+            return values
+        return values[self._get_parent_ds(self.parent.group_index_ds)]
 
     def filter(self, **filter_props):
         # TODO: I'm not sure If I want to do this? Need to check on a larger dataset than I currently have.
