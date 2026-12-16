@@ -1,3 +1,6 @@
+import ast
+import operator
+
 import numpy as np
 from sympy.abc import x as symbolic_x
 from sympy.abc import y as symbolic_y
@@ -81,6 +84,41 @@ def get_sigma(node, dynamics_params):
     return sigma[0]/3.0, sigma[1]/3.0
 
 
+_PSI_BINARY_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
+_PSI_UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+
+def parse_psi(value):
+    """Return the wavelet phase ``psi`` as a float.
+
+    A string may hold numbers, ``pi`` and ``+ - * /`` with parentheses, such as ``"-pi/2"``. Nothing else is accepted,
+    so a model file cannot run code through it.
+    """
+    if not isinstance(value, string_types):
+        return value
+
+    def evaluate(node):
+        if isinstance(node, ast.Expression):
+            return evaluate(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) \
+                and not isinstance(node.value, bool):
+            return float(node.value)
+        if isinstance(node, ast.Name) and node.id == 'pi':
+            return np.pi
+        if isinstance(node, ast.BinOp) and type(node.op) in _PSI_BINARY_OPS:
+            return _PSI_BINARY_OPS[type(node.op)](evaluate(node.left), evaluate(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _PSI_UNARY_OPS:
+            return _PSI_UNARY_OPS[type(node.op)](evaluate(node.operand))
+        raise ValueError('psi must be a number or an arithmetic expression of numbers and pi, got {!r}'.format(value))
+
+    try:
+        tree = ast.parse(value.strip(), mode='eval')
+        return evaluate(tree)
+    except (SyntaxError, ZeroDivisionError) as err:
+        raise ValueError('psi must be a number or an arithmetic expression of numbers and pi, got {!r}'.format(value)) \
+            from err
+
+
 def get_wavelet_params(node, dynamics_params):
 
     t_mod_freq = node.t_mod_freq if node.t_mod_freq is not None else dynamics_params['t_mod_freq']
@@ -100,8 +138,7 @@ def get_wavelet_params(node, dynamics_params):
     else:
         theta = np.pi / 2
     psi = node.psi if node.psi is not None else dynamics_params['psi']
-    if isinstance(psi, string_types):
-        psi = eval(psi.replace('pi', 'np.pi'))
+    psi = parse_psi(psi)
     delay = node.delay if node.delay is not None else dynamics_params['delay']
     direction = node.direction if node.direction is not None else dynamics_params['direction']
 
