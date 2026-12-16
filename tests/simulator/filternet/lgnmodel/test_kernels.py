@@ -30,6 +30,14 @@ def test_temporalfilter_kernel():
     assert(np.isclose(sum(kernel.full()), 1.0))
 
 
+@pytest.mark.parametrize('reverse', [False, True])
+def test_empty_temporal_kernel(reverse):
+    times = np.arange(5) / 1000
+    kernel = Kernel1D(times, np.zeros_like(times), reverse=reverse)
+    assert len(kernel) == 0
+    np.testing.assert_array_equal(kernel.full(), np.zeros_like(times))
+
+
 def test_spatiotemporalfilter_kernel():
     mv = movie.Movie(np.zeros((1001, 120, 240)), t_range=np.linspace(0.0, 1.0, 1001, endpoint=True))
 
