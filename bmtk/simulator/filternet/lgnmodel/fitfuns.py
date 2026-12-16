@@ -106,15 +106,13 @@ def invnl(x):
 
 
 def ff(x, c, dc):
-    rowsize = np.size(x,0)
-    m = []
-    for i in range(rowsize): 
-        xi = x[i]
-        ci = c[i]
-        val=(np.cos(np.max([-pi, np.min([pi, (xi-ci)*pi/dc/2])])) + 1)/2
-        m.append(val)
-        
-    return np.array(m)
+    rowsize = np.size(x, 0)
+    if rowsize == 0:
+        return np.empty(0, dtype=np.float64)
+    x_rows = np.asarray(x)[:rowsize]
+    c_rows = np.asarray(c)[:rowsize]
+    phase = np.asarray(x_rows - c_rows, dtype=np.float64) * np.pi / dc / 2
+    return (np.cos(np.clip(phase, -np.pi, np.pi)) + 1) / 2
 
 
 def normalizecols(A):
