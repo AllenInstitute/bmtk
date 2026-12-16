@@ -104,10 +104,7 @@ def test_group_row_mapping_handles_interleaved_and_empty_groups():
     assert NetworkAdaptor("test", "input").canonical_edge_order is None
 
 
-@pytest.mark.parametrize("network_type", ["recurrent", "input"])
-def test_sonata_loader_preserves_interleaved_groups_and_population_offsets(
-    tmp_path, network_type
-):
+def _two_population_adaptor(tmp_path, network_type):
     from bmtk.utils import sonata
 
     types_path = tmp_path / "types.csv"
@@ -165,6 +162,14 @@ def test_sonata_loader_preserves_interleaved_groups_and_population_offsets(
     adaptor._dynamics_params_lu["node_type_id"] = [1]
     lookup = pd.DataFrame({"dyn_params_idx": [0, 1]}, index=[10, 11])
     adaptor._synaptic_dyn_params = lambda: ({}, {"first": lookup, "second": lookup})
+    return adaptor
+
+
+@pytest.mark.parametrize("network_type", ["recurrent", "input"])
+def test_sonata_loader_preserves_interleaved_groups_and_population_offsets(
+    tmp_path, network_type
+):
+    adaptor = _two_population_adaptor(tmp_path, network_type)
     loaded = adaptor.to_dict()
     synapses = loaded["synapses"] if network_type == "recurrent" else loaded
     order = (
@@ -176,3 +181,25 @@ def test_sonata_loader_preserves_interleaved_groups_and_population_offsets(
     np.testing.assert_array_equal(synapses["weights"][order], [13.0, 17.0, 11.0, 23.0])
     np.testing.assert_array_equal(synapses["delays"][order], [1.0, 2.0, 1.0, 2.0])
     np.testing.assert_array_equal(adaptor._edge_type_ids[order], [10, 11, 10, 11])
+
+
+def test_recurrent_rebuild_reuses_edges_and_refreshes_synapse_ids(tmp_path):
+    """``RNN.build`` rebuilds the recurrent dict after resetting the synaptic table: the edge
+    arrays are read once and shared, the synapse ids follow the current table."""
+    adaptor = _two_population_adaptor(tmp_path, "recurrent")
+    first = adaptor.to_dict()["synapses"]
+    lookup = pd.DataFrame({"dyn_params_idx": [5, 3]}, index=[10, 11])
+    adaptor._synaptic_dyn_params = lambda: ({}, {"first": lookup, "second": lookup})
+    second = adaptor.to_dict()["synapses"]
+    for key in ("indices", "weights", "delays"):
+        assert second[key] is first[key]
+        assert not second[key].flags.writeable
+    order = adaptor.canonical_edge_order
+    np.testing.assert_array_equal(first["syn_ids"][order], [0, 1, 0, 1])
+    np.testing.assert_array_equal(second["syn_ids"][order], [5, 3, 5, 3])
+    # A different id mapping reads the edges again.
+    adaptor.id_maps = SimpleNamespace(bmtk2tf_id_map=lambda population: np.array([2, 1, 0]))
+    third = adaptor.to_dict()["synapses"]
+    assert third["indices"] is not first["indices"]
+    np.testing.assert_array_equal(
+        np.sort(third["indices"], axis=0), np.sort(2 - first["indices"], axis=0))

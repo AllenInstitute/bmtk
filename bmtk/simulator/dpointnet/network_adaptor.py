@@ -11,6 +11,7 @@ from time import time
 from bmtk.utils import sonata
 from .id_maps import TFIDMap
 from .io_tools import io
+from .host_sort import inverse_permutation, present_type_ids, stable_argsort, take
 
 
 def lex_sort_order_np(indices):
@@ -25,8 +26,32 @@ def lex_sort_order_np(indices):
         if stride <= limit and int(indices[:, 0].max()) * stride + second_max <= limit:
             keys = indices[:, 0].astype(np.uint64) * np.uint64(stride)
             keys += indices[:, 1].astype(np.uint64, copy=False)
-            return np.argsort(keys, kind="stable")
+            return stable_argsort(keys)
     return np.lexsort((indices[:, 1], indices[:, 0]))
+
+
+def _lookup_by_index(series, keys):
+    """``series.loc[keys].values`` for integer index labels, as one vectorized gather.
+
+    Raises ``KeyError`` for labels missing from the index, as ``.loc`` does.
+    """
+    labels = np.asarray(series.index)
+    values = np.asarray(series.values)
+    keys = np.asarray(keys)
+    if keys.size == 0:
+        return values[:0]
+    if np.issubdtype(labels.dtype, np.integer) and labels.size and int(labels.min()) >= 0 \
+            and int(labels.max()) < max(1 << 24, 4 * labels.size):
+        table = np.full(int(labels.max()) + 1, -1, np.int64)
+        table[labels] = np.arange(labels.size)
+        if int(keys.min()) < 0 or int(keys.max()) >= table.size:
+            raise KeyError("Edge type id not found in the edge-types table.")
+        positions = table[keys]
+    else:
+        positions = series.index.get_indexer(keys)
+    if (positions < 0).any():
+        raise KeyError("Edge type id not found in the edge-types table.")
+    return values[positions]
 
 
 def lex_sort_indices_np(indices, *arrays):
@@ -522,7 +547,7 @@ class SONATANetwork(NetworkAdaptor):
                 if etypes_table_df is None or 'dynamics_params' not in epop.types_table.columns:
                     continue
 
-                for etype_id in np.unique(epop.type_ids):
+                for etype_id in present_type_ids(epop):
                     dyn_params = etypes_table_df[etype_id]['dynamics_params']
                     if isinstance(dyn_params, str) and not Path(dyn_params).is_absolute():            
                         epop.types_table[etype_id]['dynamics_params'] = syn_models_path / dyn_params
@@ -629,7 +654,7 @@ class SONATANetwork(NetworkAdaptor):
             }
 
             edge_types_table = edge_pop.types_table
-            for etid in np.unique(edge_pop.type_ids):
+            for etid in present_type_ids(edge_pop):
                 dyn_params_path = edge_types_table[etid]['dynamics_params']
                 dyn_params_idx = dynamic_params_idx_lu.get(dyn_params_path, None)
                 # dyn_params_dict = dynamic_params_lu.get(dyn_params_path, None)
@@ -687,79 +712,21 @@ class SONATANetwork(NetworkAdaptor):
 
         # dict = super().to_dict()
         n_nodes = len(self._sonata_node_pop.node_ids)
-
-        n_edges = 0
-        for edge_pop in self._sonata_edge_pops:
-            n_edges += len(edge_pop)
-
-        self._source_tf_ids = np.zeros((n_edges,), dtype=np.uint32)
-        self._target_tf_ids = np.zeros(n_edges, dtype=np.uint32)
-        self._edge_type_ids = np.zeros(n_edges, dtype=np.uint32)
-        weights = np.zeros(n_edges, dtype=np.float32)
-        delays = np.zeros(n_edges, dtype=np.float32)
-        syn_ids = np.zeros(n_edges, dtype=np.uint8)
         syn_dyn_params, syn_dyn_parms_lu = self._synaptic_dyn_params()
-
-        population_offset = 0
-        for edge_pop in self._sonata_edge_pops:
-            et_table = edge_pop.types_table.to_dataframe()
-            src_pop = edge_pop.source_population 
-            trg_pop = edge_pop.target_population
-
-            for model_grp in edge_pop.groups:
-                rows, group_indices = self._edge_group_rows(edge_pop, model_grp)
-                destination = rows + population_offset
-                self._source_tf_ids[destination] = self.id_maps.bmtk2tf_id_map(src_pop)[
-                    model_grp.src_node_ids[()]
-                ]
-                self._target_tf_ids[destination] = self.id_maps.bmtk2tf_id_map(trg_pop)[
-                    model_grp.trg_node_ids[()]
-                ]
-                self._edge_type_ids[destination] = model_grp.edge_type_ids
-
-                if 'syn_weight' in model_grp.columns:
-                    weights[destination] = model_grp.get_values(
-                        "syn_weight", all_rows=True
-                    )[group_indices]
-                elif 'syn_weight' in et_table.columns:
-                    weights[destination] = et_table.loc[model_grp.edge_type_ids][
-                        "syn_weight"
-                    ]
-                else:
-                    raise Exception()
-
-                if 'delay' in model_grp.columns:
-                    delays[destination] = model_grp.get_values("delay", all_rows=True)[
-                        group_indices
-                    ]
-                elif 'delay' in et_table.columns:
-                    delays[destination] = et_table.loc[model_grp.edge_type_ids]["delay"]
-                else:
-                    raise Exception()
-
-                if 'dynamics_params' in model_grp.columns:
-                    raise NotImplementedError()
-                elif 'dynamics_params' in et_table.columns:
-                    syn_ids[destination] = (
-                        syn_dyn_parms_lu[edge_pop.name]
-                        .loc[model_grp.edge_type_ids]["dyn_params_idx"]
-                        .values
-                    )
-                else:
-                    raise Exception()
-            population_offset += len(edge_pop)
-
-        indices = np.column_stack((self._target_tf_ids, self._source_tf_ids))
-        sort_order = lex_sort_order_np(indices)
-        self._canonical_edge_order = np.empty(len(sort_order), dtype=sort_order.dtype)
-        self._canonical_edge_order[sort_order] = np.arange(len(sort_order))
-        indices = indices[sort_order]
-        weights = weights[sort_order]
-        delays = delays[sort_order]
-        syn_ids = syn_ids[sort_order]
-        self._edge_type_ids = self._edge_type_ids[sort_order]
-        self._target_tf_ids = self._target_tf_ids[sort_order]
-        self._source_tf_ids = self._source_tf_ids[sort_order]
+        edges = self._sorted_recurrent_edges()
+        # Synapse ids follow the global dynamics-parameter table, which ``RNN.build`` resets
+        # (and may refit) before building: they are derived anew on every call.
+        syn_ids = np.zeros(len(edges["edge_type_ids"]), dtype=np.uint8)
+        for index, edge_pop in enumerate(self._sonata_edge_pops):
+            members = slice(None) if len(self._sonata_edge_pops) == 1 else edges["population"] == index
+            syn_ids[members] = _lookup_by_index(
+                syn_dyn_parms_lu[edge_pop.name]["dyn_params_idx"], edges["edge_type_ids"][members]
+            )
+        indices, weights, delays = edges["indices"], edges["weights"], edges["delays"]
+        self._canonical_edge_order = edges["canonical_edge_order"]
+        self._edge_type_ids = edges["edge_type_ids"]
+        self._target_tf_ids = edges["target"]
+        self._source_tf_ids = edges["source"]
 
         rec_dict = {
             'name': self.population_name,
@@ -769,7 +736,7 @@ class SONATANetwork(NetworkAdaptor):
             'node_params': self._recurrent_node_params(),
             'synapses': {
                 'indices': indices,
-                'weights': weights.astype(np.float32),
+                'weights': weights.astype(np.float32, copy=False),
                 'delays': delays,
                 'dense_shape': (n_nodes, n_nodes),
                 'syn_ids': syn_ids,
@@ -783,6 +750,92 @@ class SONATANetwork(NetworkAdaptor):
                 pkl.dump(rec_dict, f)
 
         return rec_dict
+
+    def _sorted_recurrent_edges(self):
+        """Canonically sorted edge arrays, read once per adaptor and id mapping.
+
+        They depend only on the SONATA files and the TF id maps, not on the synaptic
+        dynamics table, so the rebuild ``RNN.build`` forces reuses them (read only).
+        """
+        maps = [
+            (self.id_maps.bmtk2tf_id_map(edge_pop.source_population),
+             self.id_maps.bmtk2tf_id_map(edge_pop.target_population))
+            for edge_pop in self._sonata_edge_pops
+        ]
+        cached = getattr(self, "_recurrent_edge_cache", None)
+        if cached is not None and len(cached["maps"]) == len(maps) and all(
+            np.array_equal(a, c) and np.array_equal(b, d)
+            for (a, b), (c, d) in zip(maps, cached["maps"])
+        ):
+            return cached
+
+        n_edges = 0
+        for edge_pop in self._sonata_edge_pops:
+            n_edges += len(edge_pop)
+        source = np.zeros((n_edges,), dtype=np.uint32)
+        target = np.zeros(n_edges, dtype=np.uint32)
+        edge_type_ids = np.zeros(n_edges, dtype=np.uint32)
+        population = np.zeros(n_edges, dtype=np.uint16) if len(self._sonata_edge_pops) > 1 else None
+        weights = np.zeros(n_edges, dtype=np.float32)
+        delays = np.zeros(n_edges, dtype=np.float32)
+
+        population_offset = 0
+        for index, edge_pop in enumerate(self._sonata_edge_pops):
+            et_table = edge_pop.types_table.to_dataframe()
+            source_map, target_map = maps[index]
+            for model_grp in edge_pop.groups:
+                rows, group_indices = self._edge_group_rows(edge_pop, model_grp)
+                destination = rows + population_offset
+                source[destination] = source_map[model_grp.src_node_ids]
+                target[destination] = target_map[model_grp.trg_node_ids]
+                group_types = model_grp.edge_type_ids
+                edge_type_ids[destination] = group_types
+                if population is not None:
+                    population[destination] = index
+
+                if 'syn_weight' in model_grp.columns:
+                    weights[destination] = model_grp.get_values(
+                        "syn_weight", all_rows=True
+                    )[group_indices]
+                elif 'syn_weight' in et_table.columns:
+                    weights[destination] = _lookup_by_index(et_table["syn_weight"], group_types)
+                else:
+                    raise Exception()
+
+                if 'delay' in model_grp.columns:
+                    delays[destination] = model_grp.get_values("delay", all_rows=True)[
+                        group_indices
+                    ]
+                elif 'delay' in et_table.columns:
+                    delays[destination] = _lookup_by_index(et_table["delay"], group_types)
+                else:
+                    raise Exception()
+
+                if 'dynamics_params' in model_grp.columns:
+                    raise NotImplementedError()
+                elif 'dynamics_params' not in et_table.columns:
+                    raise Exception()
+            population_offset += len(edge_pop)
+
+        indices = np.column_stack((target, source))
+        sort_order = lex_sort_order_np(indices)
+        cache = {
+            "maps": [(np.array(a), np.array(b)) for a, b in maps],
+            "indices": take(indices, sort_order),
+            "weights": take(weights, sort_order),
+            "delays": take(delays, sort_order),
+            "edge_type_ids": take(edge_type_ids, sort_order),
+            "population": None if population is None else take(population, sort_order),
+            "target": take(target, sort_order),
+            "source": take(source, sort_order),
+            "canonical_edge_order": inverse_permutation(sort_order),
+        }
+        del indices, weights, delays, edge_type_ids, population, target, source, sort_order
+        for key, value in cache.items():
+            if isinstance(value, np.ndarray):
+                value.setflags(write=False)
+        self._recurrent_edge_cache = cache
+        return cache
 
     def _recurrent_node_type_ids(self):
         """Per-neuron index into the node-type parameter tables, in TF order."""
