@@ -260,8 +260,75 @@ __global__ void CompactReverseRows(const T* spikes, const int64_t* ptr, const ui
   }
 }
 
+// Batches above 4: kSlice / 4 lanes share an edge and each owns 4 consecutive samples, so the
+// kSlice samples of an edge's pair are one coalesced read (as the standard spike-gradient kernel
+// maps lanes); 32 / (kSlice / 4) edges are in flight per warp. The weight gradient of rows that
+// spiked in the chunk is summed across the edge's lanes before one lane adds it.
+template <typename T, int kSlice>
+__global__ void CompactReverseRowsWide(const T* spikes, const int64_t* ptr, const uint32_t* targets,
+    const float* weights, const float* projected, const T* scale, int64_t rows, int64_t batch,
+    int64_t pairs, int64_t edges, T* spike_grad, float* weight_grad) {
+  constexpr int kPack = 4, kLanesPerEdge = kSlice / kPack, kSlots = 32 / kLanesPerEdge;
+  const int lane = threadIdx.x & 31, slot = lane / kLanesPerEdge, part = lane % kLanesPerEdge;
+  const int64_t warps = (static_cast<int64_t>(blockDim.x) * gridDim.x) >> 5;
+  const float factor = static_cast<float>(*scale);
+  for (int64_t row = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+       row < rows; row += warps) {
+    const int64_t begin = ptr[row], end = ptr[row + 1];
+    const bool valid = begin >= 0 && begin <= end && end <= edges;
+    for (int64_t first = 0; first < batch; first += kSlice) {
+      const int64_t base = first + part * kPack;
+      float spike[kPack], credit[kPack];
+      bool spiking = false;
+#pragma unroll
+      for (int k = 0; k < kPack; ++k) {
+        spike[k] = base + k < batch ? static_cast<float>(spikes[(base + k) * rows + row]) : 0.0f;
+        credit[k] = 0.0f;
+        spiking = spiking || spike[k] > 0.0f;
+      }
+      const bool active = __any_sync(0xffffffffu, spiking) && weight_grad != nullptr;
+      if (valid) {
+        for (int64_t group = begin; group < end; group += kSlots) {
+          const int64_t edge = group + slot;
+          const uint32_t pair = edge < end ? targets[edge] : 0u;
+          const bool owned = edge < end && pair < static_cast<uint64_t>(pairs);
+          const float weight = owned ? weights[edge] : 0.0f;
+          float delta = 0.0f;
+          if (owned) {
+            const float* values = projected + static_cast<int64_t>(pair) * batch;
+#pragma unroll
+            for (int k = 0; k < kPack; ++k) {
+              if (base + k < batch) {
+                const float value = values[base + k];
+                credit[k] += weight * value;
+                if (spike[k] > 0.0f) delta += spike[k] * value;
+              }
+            }
+          }
+          if (active) {
+#pragma unroll
+            for (int offset = kLanesPerEdge / 2; offset > 0; offset >>= 1)
+              delta += __shfl_xor_sync(0xffffffffu, delta, offset);
+            if (part == 0 && owned) weight_grad[edge] += delta;
+          }
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kPack; ++k) {
+        float total = credit[k];
+#pragma unroll
+        for (int offset = kLanesPerEdge; offset < 32; offset <<= 1)
+          total += __shfl_xor_sync(0xffffffffu, total, offset);
+        if (slot == 0 && base + k < batch)
+          spike_grad[(base + k) * rows + row] = static_cast<T>(total * factor);
+      }
+    }
+  }
+}
+
 // Samples per chunk follow the batch: an 8-wide chunk at batch 1 costs eight warp reductions
-// and eight-wide register arrays per row for one useful sample.
+// and eight-wide register arrays per row for one useful sample; above 4 samples, lanes share
+// edges (CompactReverseRowsWide).
 template <typename T>
 absl::Status LaunchReverseRows(const GPUDevice& device, const T* spikes, const int64_t* ptr,
     const uint32_t* targets, const float* weights, const float* projected, const T* scale, int64_t rows,
@@ -269,10 +336,16 @@ absl::Status LaunchReverseRows(const GPUDevice& device, const T* spikes, const i
   const int blocks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>((rows + 7) / 8, 1 << 20)));
 #define COMPACT_REVERSE(K) GpuLaunchKernel(CompactReverseRows<T, K>, blocks, 256, 0, device.stream(), \
     spikes, ptr, targets, weights, projected, scale, rows, batch, pairs, edges, spike_grad, weight_grad)
+#define COMPACT_REVERSE_WIDE(S) GpuLaunchKernel(CompactReverseRowsWide<T, S>, blocks, 256, 0, \
+    device.stream(), spikes, ptr, targets, weights, projected, scale, rows, batch, pairs, edges, \
+    spike_grad, weight_grad)
   if (batch <= 1) return COMPACT_REVERSE(1);
   if (batch <= 2) return COMPACT_REVERSE(2);
   if (batch <= 4) return COMPACT_REVERSE(4);
-  return COMPACT_REVERSE(8);
+  if (batch <= 8) return COMPACT_REVERSE_WIDE(8);
+  if (batch <= 16) return COMPACT_REVERSE_WIDE(16);
+  return COMPACT_REVERSE_WIDE(32);
+#undef COMPACT_REVERSE_WIDE
 #undef COMPACT_REVERSE
 }
 

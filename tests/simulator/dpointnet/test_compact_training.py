@@ -66,7 +66,7 @@ def _devices():
 
 
 @pytest.mark.parametrize("device", _devices())
-@pytest.mark.parametrize("batch", [1, 3, 9])
+@pytest.mark.parametrize("batch", [1, 3, 9, 16, 33])
 @pytest.mark.parametrize("scale", [1.0, 0.5])
 def test_reverse_matches_fp64_oracle(device, batch, scale):
     case = _case(np.random.default_rng(batch), batch, tf.float32)
@@ -139,7 +139,7 @@ def _forward_oracle(case):
 
 
 @pytest.mark.parametrize("device", _devices())
-@pytest.mark.parametrize("batch", [1, 3, 9])
+@pytest.mark.parametrize("batch", [1, 3, 8, 9, 16, 32, 33])
 @pytest.mark.parametrize("rows", [None, 23])
 def test_resource_ops_match_tensor_ops_and_oracle(device, batch, rows):
     from bmtk.simulator.dpointnet import compact_training
@@ -172,7 +172,7 @@ def test_resource_ops_match_tensor_ops_and_oracle(device, batch, rows):
 
 
 @pytest.mark.parametrize("device", _devices())
-@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("batch", [1, 3, 17])
 def test_long_spiking_rows_match_oracle(device, batch):
     """Rows of thousands of edges (a background input's fan-out) are split into queued chunks
     on the GPU; currents, credit and weight gradients still equal the FP64 oracle."""
