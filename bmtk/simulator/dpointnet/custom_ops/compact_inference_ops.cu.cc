@@ -189,13 +189,15 @@ REGISTER_KERNEL_BUILDER(Name("CompactInferenceCurrents").Device(DEVICE_GPU)
 REGISTER_KERNEL_BUILDER(Name("CompactInferenceCurrents").Device(DEVICE_GPU)
     .TypeConstraint<Eigen::half>("T"), CompactInferenceGPU<Eigen::half>);
 
+// projected[pair * batch + sample] (pair-major): the samples of one edge's pair share a memory
+// sector, so a reverse chunk gathers them together instead of from batch separate regions.
 template <typename T>
 __global__ void CompactProjectGradient(const T* grad, const T* basis, int64_t batch,
     int64_t neurons, int64_t types, int64_t bases, float* projected) {
   const int64_t pairs = neurons * types;
   for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        index < batch * pairs; index += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-    const int64_t slot = index / pairs, pair = index % pairs;
+    const int64_t pair = index / batch, slot = index % batch;
     const int64_t target = pair / types, type = pair % types;
     const T* row = grad + (slot * neurons + target) * bases;
     float sum = 0.0f;
@@ -239,7 +241,7 @@ __global__ void CompactReverseRows(const T* spikes, const int64_t* ptr, const ui
           for (int k = 0; k < kChunk; ++k) {
             const int64_t slot = first + k;
             if (slot >= batch) break;
-            const float value = projected[slot * pairs + pair];
+            const float value = projected[pair * batch + slot];
             credit[k] += weight * value;
             if (spike[k] > 0.0f) delta += spike[k] * value;
           }
