@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 from pathlib import Path
 import pickle as pkl
@@ -28,6 +30,26 @@ def lex_sort_order_np(indices):
             keys += indices[:, 1].astype(np.uint64, copy=False)
             return stable_argsort(keys)
     return np.lexsort((indices[:, 1], indices[:, 0]))
+
+
+def _release_file_cache(dataset, minimum_bytes=1 << 30):
+    """Ask the kernel to drop the cached pages of the HDF5 file behind ``dataset``.
+
+    Construction reads each large edge file once. Its page cache is charged to the job's
+    memory limit (Slurm cgroups count file cache), where it forces reclaim on every later
+    allocation of a near-limit whole-cortex build. Clean pages are only dropped, never lost.
+    """
+    try:
+        path = dataset.file.filename
+        if os.path.getsize(path) < minimum_bytes:
+            return
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(descriptor)
+    except (AttributeError, OSError, ValueError):
+        pass
 
 
 def _lookup_by_index(series, keys):
@@ -817,6 +839,8 @@ class SONATANetwork(NetworkAdaptor):
                     raise Exception()
             population_offset += len(edge_pop)
 
+        for edge_pop in self._sonata_edge_pops:
+            _release_file_cache(getattr(edge_pop, "_source_node_id_ds", None))
         indices = np.column_stack((target, source))
         sort_order = lex_sort_order_np(indices)
         cache = {
