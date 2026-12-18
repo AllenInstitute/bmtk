@@ -99,27 +99,68 @@ reserves memory in doubling regions; at whole-cortex scale it reserved 132.6 GiB
 Measured results
 ----------------
 
-Twelve-area cortex subset (458,177 neurons, 155,835,964 recurrent edges), FP32,
-batch 1, 1500 steps, one V100-SXM2-32GB: three updates and validation equal the
-packaged four-rank neuron-partitioned reference within 1e-7 relative; the
-streamed SONATA export is identical to the DataFrame export. On one V100 the
-standard layout takes 10.4 s per update with a 12.2 GiB TensorFlow peak and the
-compact recipe above 12.2 s with a 2.7 GiB peak: about 1.2x slower for 4.5x less GPU
-memory. With device Adam slots and no record offload, as in the standard run, the
-compact layout takes 11.5 s with a 6.7 GiB peak. Most of a compact update is the
-reverse pass over every edge (7.7 s of GPU time, against 7.1 s for the standard credit
-and weight-gradient kernels); the forward currents take 0.5 s (0.2 s standard).
+Twelve-area cortex subset (458,177 neurons, 155,835,964 recurrent edges), FP32, 1500
+steps: three updates and validation equal the packaged four-rank neuron-partitioned
+reference within 1e-7 relative, and the streamed SONATA export equals the DataFrame
+export. Seconds per update and TensorFlow peak GiB of the compact recipe above, the
+standard layout, and the standard layout with ``record_offload`` (which it needs from
+batch 8 on a 32 GB V100):
+
+.. list-table::
+   :header-rows: 1
+
+   * - GPU, batch
+     - Standard
+     - Standard + record offload
+     - Compact
+   * - V100, 1
+     - 10.4 s, 12.2 GiB
+     -
+     - 12.2 s, 2.7 GiB
+   * - V100, 8
+     - out of memory
+     - 41.6 s, 11.1 GiB
+     - 48.3 s, 5.9 GiB
+   * - V100, 16
+     - out of memory
+     - 71.3 s, 13.8 GiB
+     - 77.1 s, 9.2 GiB
+   * - V100, 32
+     - out of memory
+     - 161.4 s, 20.6 GiB
+     - 135.3 s, 15.9 GiB
+   * - H200, 1
+     - 7.0 s, 12.2 GiB
+     -
+     - 10.0 s, 2.7 GiB
+   * - H200, 32
+     - 31.0 s, 111.8 GiB
+     - 31.5 s, 20.4 GiB
+     - 36.3 s, 15.9 GiB
+
+Host memory during training is about 20 GiB at batch 1 and 115 GiB at batch 32 with
+record offload (offloaded records are host memory). The standard layout's validation
+materializes ``[time, batch, neurons]`` outputs and runs out of device memory from batch
+4 on a V100 and at batch 32 on an H200; compact validation streams its statistics.
 
 Whole cortex (9,319,178 neurons, 8,492,400,799 recurrent and 93,191,780 background
-edges), same recipe, one H200 NVL, one process: setup 5.0 h, updates 365-411 s,
-TensorFlow peak 109.9 GiB (fixed 138000 MiB pool), host peak 1.18 TiB, SONATA export
-of all edges 69 min. For comparison, a four-H200 neuron-partitioned run of the same
-network took about 146 s per update.
+edges), FP32, batch 1, 1500 steps, one H200 NVL, one process: setup 1.4 h (64 CPU
+threads), updates 204-246 s, TensorFlow peak 110.1 GiB (fixed 138000 MiB pool), host
+peak 1.09 TiB. For comparison, a four-H200 neuron-partitioned run of the same network
+took about 146 s per update.
+
+Setup sorts, deduplicates and permutes edge-sized host arrays with up to 64 threads
+(the process's CPU affinity, e.g. the Slurm allocation); request CPUs accordingly. A
+build close to the job's memory limit also pays for the file cache of the edge files,
+which Slurm counts against the limit; the loader drops the cached pages of each large
+edge file after reading it.
 
 Compact training trades speed for memory: its forward pass walks each spiking row
 with whole warps (rows longer than 1024 edges are split across warps) and adds into
 global (target, synapse type) sums, instead of the standard layout's routed
-shared-memory sweep, whose per-edge routing tables it does not store. Prefer the standard layout, or neuron partitioning across GPUs, whenever
+shared-memory sweep, whose per-edge routing tables it does not store. Its reverse pass
+gathers each edge's credit from a pair-major table, with lanes sharing an edge above
+batch 4. Prefer the standard layout, or neuron partitioning across GPUs, whenever
 the network fits.
 
 Implementation notes
