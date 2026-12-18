@@ -203,3 +203,53 @@ def test_recurrent_rebuild_reuses_edges_and_refreshes_synapse_ids(tmp_path):
     assert third["indices"] is not first["indices"]
     np.testing.assert_array_equal(
         np.sort(third["indices"], axis=0), np.sort(2 - first["indices"], axis=0))
+
+
+@pytest.mark.parametrize("compression", ["gzip", 3, "lzf", None])
+@pytest.mark.parametrize("two_sources", [False, True])
+def test_streamed_export_writes_file_order_edges(tmp_path, monkeypatch, compression, two_sources):
+    """Compact-layout export: threaded gathers and (gzip) precompressed chunks give the edges
+    in file order with physical weights, split by population pair."""
+    rng = np.random.default_rng(5)
+    n_edges, n_nodes = 10_007, 50
+    order = rng.permutation(n_edges)  # file row -> canonical position
+    source_tf = rng.integers(0, n_nodes, n_edges).astype(np.uint32)
+    target_tf = rng.integers(0, n_nodes, n_edges).astype(np.uint32)
+    edge_types = rng.integers(100, 105, n_edges).astype(np.uint32)
+    master = rng.normal(size=n_edges).astype(np.float32)
+    factor = rng.uniform(1, 2, n_edges).astype(np.float32)
+    node_ids = np.arange(n_nodes, dtype=np.int64) * 3 + 1
+    source_pops = (np.arange(n_nodes) % 2) if two_sources else np.zeros(n_nodes, np.int64)
+    source_names = ["a", "b"] if two_sources else ["v1"]
+
+    def lookup(populations):
+        if populations == "sources":
+            return node_ids, source_pops, source_names
+        return node_ids, np.zeros(n_nodes, np.int64), ["v1"]
+
+    monkeypatch.setattr(ModelWeights, "_tf_lookup", staticmethod(lookup))
+    adaptor = SimpleNamespace(source_tf_ids=source_tf, target_tf_ids=target_tf, _edge_type_ids=edge_types,
+                              canonical_edge_order=order, _source_populations="sources",
+                              _target_populations="targets")
+    cell = SimpleNamespace(_compact_training=True, recurrent_weight_values=master,
+                           _recurrent_export_factor=factor, inputs={})
+    rnn = SimpleNamespace(inputs_populations=[], get_network=lambda name: adaptor)
+    weights = ModelWeights(rnn, cell)
+    weights._to_sonata_streamed(tmp_path, overwrite=False, compression=compression, chunk=4000, h5_chunk=1000)
+
+    physical = master * factor
+    file_pops = source_pops[source_tf[order]]
+    for code, name in enumerate(source_names):
+        rows = order[file_pops == code]
+        with h5py.File(tmp_path / f"{name}_v1_edges.h5") as handle:
+            group = handle[f"edges/{name}_to_v1"]
+            np.testing.assert_array_equal(group["source_node_id"], node_ids[source_tf[rows]])
+            np.testing.assert_array_equal(group["target_node_id"], node_ids[target_tf[rows]])
+            np.testing.assert_array_equal(group["edge_type_id"], edge_types[rows])
+            np.testing.assert_array_equal(group["edge_group_id"], np.zeros(rows.size))
+            np.testing.assert_array_equal(group["edge_group_index"], np.arange(rows.size))
+            np.testing.assert_array_equal(group["0/syn_weight"], physical[rows])
+            expected = None if compression is None else "lzf" if compression == "lzf" else "gzip"
+            assert group["0/syn_weight"].compression == expected
+            if compression == 3:
+                assert group["0/syn_weight"].compression_opts == 3

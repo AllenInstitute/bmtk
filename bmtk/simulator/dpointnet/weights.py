@@ -1,10 +1,44 @@
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import pandas as pd
 import numpy as np
 import h5py
-from pathlib import Path
 
 from bmtk.utils.sonata.utils import add_hdf5_magic, add_hdf5_version
 from ._options import normalize_sonata_compression
+
+
+_DEFAULT_GZIP_LEVEL = 4  # h5py's level for compression="gzip"
+
+
+def _write_edges(dataset, offset, values, compression, pool):
+    """``dataset[offset:offset + len(values)] = values``; gzip chunks are deflated in threads.
+
+    HDF5's gzip filter is zlib deflate of each whole chunk (a partial final chunk is padded with
+    the zero fill value), so chunk-aligned writes can be precompressed in parallel and stored with
+    ``write_direct_chunk``; readers see the same values. Other cases use the normal write.
+    """
+    length = int(values.size)
+    chunks = dataset.chunks
+    level = _DEFAULT_GZIP_LEVEL if compression == 'gzip' else compression
+    if (not isinstance(level, int) or isinstance(level, bool) or chunks is None or length == 0
+            or offset % chunks[0] or (offset + length != dataset.shape[0] and length % chunks[0])
+            or dataset.fillvalue != 0 or dataset.shuffle or dataset.fletcher32 or dataset.scaleoffset):
+        dataset[offset:offset + length] = values
+        return
+    size = chunks[0]
+    values = np.ascontiguousarray(values, dtype=dataset.dtype)
+
+    def deflate(begin):
+        block = values[begin:begin + size]
+        if block.size < size:
+            block = np.concatenate([block, np.zeros(size - block.size, dtype=block.dtype)])
+        return begin, zlib.compress(block.tobytes(), level)
+
+    for begin, data in pool.map(deflate, range(0, length, size)):
+        dataset.id.write_direct_chunk((offset + begin,), data, 0)
 
 
 class ModelWeights:
@@ -129,82 +163,102 @@ class ModelWeights:
         pop_codes[tf_ids] = codes.reshape(-1)
         return node_ids, pop_codes, [str(name) for name in names]
 
-    def _to_sonata_streamed(self, output_dir, overwrite, compression, chunk=1 << 26):
+    def _to_sonata_streamed(self, output_dir, overwrite, compression, chunk=1 << 26, h5_chunk=1 << 20):
         """The :meth:`_to_sonata_dataframe` files, written in bounded chunks of edges.
 
         Billion-edge networks cannot hold the per-edge DataFrame (object population columns and
-        a groupby copy); rows, groups, datasets and dtypes are the same.
+        a groupby copy); rows, groups, datasets and dtypes are the same. Gathers are threaded and,
+        with gzip, HDF5 chunks are deflated in threads and written as precompressed chunks.
         """
-        for netname in self._networks:
-            physical = self._physical_weights(netname)
-            adaptor = self.rnn.get_network(netname)
-            source_tf = np.asarray(adaptor.source_tf_ids)
-            target_tf = np.asarray(adaptor.target_tf_ids)
-            edge_types = np.asarray(adaptor._edge_type_ids)
-            order = adaptor.canonical_edge_order
-            n_edges = physical.size
-            if not (source_tf.size == target_tf.size == edge_types.size == n_edges):
-                raise ValueError(f'Edge tables of {netname!r} do not match its weights.')
-            source_nodes, source_pops, source_names = self._tf_lookup(adaptor._source_populations)
-            target_nodes, target_pops, target_names = self._tf_lookup(adaptor._target_populations)
+        from .host_sort import host_threads, take
 
-            def rows(start):
-                stop = min(start + chunk, n_edges)
-                return np.arange(start, stop) if order is None else np.asarray(order[start:stop])
+        if chunk % h5_chunk:
+            raise ValueError("The export chunk must be a multiple of the HDF5 chunk.")
+        with ThreadPoolExecutor(host_threads()) as pool:
+            for netname in self._networks:
+                self._export_network_streamed(
+                    netname, output_dir, overwrite, compression, chunk, h5_chunk, pool, take)
 
-            def pair_codes(index):
-                return source_pops[source_tf[index]] * len(target_names) + target_pops[target_tf[index]]
+    def _export_network_streamed(self, netname, output_dir, overwrite, compression, chunk, h5_chunk,
+                                 pool, take):
+        physical = self._physical_weights(netname)
+        adaptor = self.rnn.get_network(netname)
+        source_tf = np.asarray(adaptor.source_tf_ids)
+        target_tf = np.asarray(adaptor.target_tf_ids)
+        edge_types = np.asarray(adaptor._edge_type_ids)
+        order = adaptor.canonical_edge_order
+        n_edges = physical.size
+        if not (source_tf.size == target_tf.size == edge_types.size == n_edges):
+            raise ValueError(f'Edge tables of {netname!r} do not match its weights.')
+        source_nodes, source_pops, source_names = self._tf_lookup(adaptor._source_populations)
+        target_nodes, target_pops, target_names = self._tf_lookup(adaptor._target_populations)
+        single_pair = len(source_names) == len(target_names) == 1
 
-            counts = np.zeros(len(source_names) * len(target_names), dtype=np.int64)
+        def rows(start):
+            stop = min(start + chunk, n_edges)
+            return np.arange(start, stop) if order is None else np.asarray(order[start:stop])
+
+        def pair_codes(index):
+            return (take(source_pops, take(source_tf, index)) * len(target_names)
+                    + take(target_pops, take(target_tf, index)))
+
+        counts = np.zeros(len(source_names) * len(target_names), dtype=np.int64)
+        if single_pair:
+            counts[0] = n_edges
+        else:
             for start in range(0, n_edges, chunk):
                 counts += np.bincount(pair_codes(rows(start)), minlength=counts.size)
-            writers = {}
-            for code in np.flatnonzero(counts):
-                src_pop, trg_pop = source_names[code // len(target_names)], target_names[code % len(target_names)]
-                h5_path = Path(output_dir) / f'{src_pop}_{trg_pop}_edges.h5'
-                h5_path.parent.mkdir(exist_ok=True, parents=True)
-                grp_name = f'/edges/{src_pop}_to_{trg_pop}'
-                h5_out = h5py.File(h5_path, 'a')
-                add_hdf5_magic(h5_out)
-                add_hdf5_version(h5_out)
-                if grp_name in h5_out:
-                    if overwrite:
-                        del h5_out[grp_name]
-                    else:
-                        h5_out.close()
-                        raise ValueError(f'SONATA file {h5_path} already exists with group {grp_name}. Please delete or set overwrite=True.')
-                group = h5_out.create_group(grp_name)
-                count = int(counts[code])
-                options = dict(compression=compression, chunks=(min(count, 1 << 20),) if count else None)
-                datasets = {
-                    'source_node_id': group.create_dataset('source_node_id', (count,), dtype=np.int64, **options),
-                    'target_node_id': group.create_dataset('target_node_id', (count,), dtype=np.int64, **options),
-                    'edge_type_id': group.create_dataset('edge_type_id', (count,), dtype=edge_types.dtype, **options),
-                    'edge_group_id': group.create_dataset('edge_group_id', (count,), dtype=int, **options),
-                    'edge_group_index': group.create_dataset('edge_group_index', (count,), dtype=int, **options),
-                    'syn_weight': group.create_dataset('0/syn_weight', (count,), dtype=physical.dtype, **options),
-                }
-                group['source_node_id'].attrs['node_population'] = src_pop
-                group['target_node_id'].attrs['node_population'] = trg_pop
-                writers[int(code)] = [h5_out, datasets, 0]
-            try:
-                for start in range(0, n_edges, chunk):
-                    index = rows(start)
-                    codes = pair_codes(index)
-                    for code, writer in writers.items():
-                        _, datasets, offset = writer
-                        selected = index if len(writers) == 1 else index[codes == code]
-                        end = offset + selected.size
-                        datasets['source_node_id'][offset:end] = source_nodes[source_tf[selected]]
-                        datasets['target_node_id'][offset:end] = target_nodes[target_tf[selected]]
-                        datasets['edge_type_id'][offset:end] = edge_types[selected]
-                        datasets['edge_group_id'][offset:end] = 0
-                        datasets['edge_group_index'][offset:end] = np.arange(offset, end)
-                        datasets['syn_weight'][offset:end] = physical[selected]
-                        writer[2] = end
-            finally:
-                for h5_out, _, _ in writers.values():
+        writers = {}
+        for code in np.flatnonzero(counts):
+            src_pop, trg_pop = source_names[code // len(target_names)], target_names[code % len(target_names)]
+            h5_path = Path(output_dir) / f'{src_pop}_{trg_pop}_edges.h5'
+            h5_path.parent.mkdir(exist_ok=True, parents=True)
+            grp_name = f'/edges/{src_pop}_to_{trg_pop}'
+            h5_out = h5py.File(h5_path, 'a')
+            add_hdf5_magic(h5_out)
+            add_hdf5_version(h5_out)
+            if grp_name in h5_out:
+                if overwrite:
+                    del h5_out[grp_name]
+                else:
                     h5_out.close()
+                    raise ValueError(f'SONATA file {h5_path} already exists with group {grp_name}. Please delete or set overwrite=True.')
+            group = h5_out.create_group(grp_name)
+            count = int(counts[code])
+            options = dict(compression=compression, chunks=(min(count, h5_chunk),) if count else None)
+            datasets = {
+                'source_node_id': group.create_dataset('source_node_id', (count,), dtype=np.int64, **options),
+                'target_node_id': group.create_dataset('target_node_id', (count,), dtype=np.int64, **options),
+                'edge_type_id': group.create_dataset('edge_type_id', (count,), dtype=edge_types.dtype, **options),
+                'edge_group_id': group.create_dataset('edge_group_id', (count,), dtype=int, **options),
+                'edge_group_index': group.create_dataset('edge_group_index', (count,), dtype=int, **options),
+                'syn_weight': group.create_dataset('0/syn_weight', (count,), dtype=physical.dtype, **options),
+            }
+            group['source_node_id'].attrs['node_population'] = src_pop
+            group['target_node_id'].attrs['node_population'] = trg_pop
+            writers[int(code)] = [h5_out, datasets, 0]
+        try:
+            for start in range(0, n_edges, chunk):
+                index = rows(start)
+                codes = None if single_pair else pair_codes(index)
+                for code, writer in writers.items():
+                    _, datasets, offset = writer
+                    selected = index if single_pair else index[codes == code]
+                    end = offset + selected.size
+                    columns = {
+                        'source_node_id': take(source_nodes, take(source_tf, selected)),
+                        'target_node_id': take(target_nodes, take(target_tf, selected)),
+                        'edge_type_id': take(edge_types, selected),
+                        'edge_group_id': np.zeros(selected.size, dtype=int),
+                        'edge_group_index': np.arange(offset, end),
+                        'syn_weight': take(physical, selected),
+                    }
+                    for name, values in columns.items():
+                        _write_edges(datasets[name], offset, values, compression, pool)
+                    writer[2] = end
+        finally:
+            for h5_out, _, _ in writers.values():
+                h5_out.close()
 
     def _to_sonata_dataframe(self, output_dir, overwrite, compression):
         weights_df = self.to_dataframe()
