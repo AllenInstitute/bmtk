@@ -14,6 +14,8 @@ import types
 import numpy as np
 import tensorflow as tf
 
+from .host_sort import inverse_permutation, scatter, take
+
 
 @tf.custom_gradient
 def _permute(values, order, inverse):
@@ -25,6 +27,19 @@ def _permute(values, order, inverse):
     return result, gradient
 
 
+def _is_permutation(order, n):
+    """Whether ``order`` holds each of ``0 .. n - 1`` exactly once (one linear pass)."""
+    if order.shape != (n,):
+        return False
+    if n == 0:
+        return True
+    if int(order.min()) < 0 or int(order.max()) >= n:
+        return False
+    seen = np.zeros(n, bool)
+    seen[order] = True
+    return bool(seen.all())
+
+
 class CsrMasterLayout:
     def __init__(self, connectivity, *, host_lifecycle=False):
         n = connectivity["n_edges"]
@@ -33,7 +48,7 @@ class CsrMasterLayout:
             order = np.asarray(connectivity["host_edge_order"])
         else:
             order = self._read_order(connectivity, n)
-        if not np.array_equal(np.sort(order), np.arange(n)):
+        if not _is_permutation(order, n):
             raise ValueError("CSR master mapping must be a reversible edge permutation.")
         self.checkpoint_key = "CSR_MASTER_V1_" + hashlib.sha256(
             order.astype("<i8", copy=False).tobytes()
@@ -63,19 +78,15 @@ class CsrMasterLayout:
     def canonical_to_csr(self):
         if not self.host_lifecycle:
             return self._canonical_to_csr
-        inverse = np.empty_like(self.csr_to_canonical)
-        inverse[self.csr_to_canonical] = np.arange(inverse.size, dtype=inverse.dtype)
-        return inverse
+        return inverse_permutation(self.csr_to_canonical)
 
     def host_to_live(self, canonical):
         canonical = self._host_edges(canonical)
-        return canonical[np.asarray(self.csr_to_canonical)]
+        return take(canonical, self.csr_to_canonical)
 
     def host_to_canonical(self, live):
         live = self._host_edges(live)
-        result = np.empty_like(live)
-        result[np.asarray(self.csr_to_canonical)] = live
-        return result
+        return scatter(np.empty_like(live), self.csr_to_canonical, live)
 
     def _host_edges(self, values):
         values = np.asarray(values)

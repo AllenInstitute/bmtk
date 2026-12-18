@@ -1,10 +1,12 @@
 import numpy as np
 import tensorflow as tf
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from . import loss_utils
 from .streaming import StreamingSpikeLoss
+from ..host_sort import host_threads, stable_argsort, take, unique_inverse
 
 
 _weight_regularization_scope = ContextVar("weight_regularization_scope", default=None)
@@ -91,10 +93,12 @@ def attribute_group_keys(adaptor, group_by, edges):
         raise ValueError("Too many attribute combinations for weight-distribution group keys.")
     keys = {}
     for name, (targets, sources, edge_types) in edges.items():
-        key = target_table[np.asarray(targets)] * source_radix + source_table[np.asarray(sources)]
+        key = take(target_table, np.asarray(targets))
+        key *= source_radix
+        key += take(source_table, np.asarray(sources))
         for lookup, size in edge_columns:
             key *= size
-            key += lookup[np.asarray(edge_types)]
+            key += take(lookup, np.asarray(edge_types))
         keys[name] = key
     return keys
 
@@ -118,13 +122,13 @@ def _connection_type_ids(network, data_dir='', endpoints=None):
         pre_cells, post_cells = (np.asarray(ids, dtype=np.int64) for ids in endpoints)
 
     pop_ids_synapses = pop_ids_cells[pre_cells] * 1000 + pop_ids_cells[post_cells]
-    _, connection_type_ids = np.unique(pop_ids_synapses, return_inverse=True)
+    _, connection_type_ids = unique_inverse(pop_ids_synapses)
     return connection_type_ids
 
 
 def _build_group_order(group_ids, n_groups):
     """Stable bucket ordering by group id with CSR row_splits."""
-    order = np.argsort(group_ids, kind='stable')
+    order = stable_argsort(group_ids)
     counts = np.bincount(group_ids, minlength=n_groups)
     row_splits = np.empty(n_groups + 1, dtype=np.int64)
     row_splits[0] = 0
@@ -135,9 +139,13 @@ def _build_group_order(group_ids, n_groups):
 def _sort_initial_values_by_group(initial_values, order, row_splits):
     """Sort initial values independently inside each group segment."""
     out = np.empty(initial_values.shape[0], dtype=initial_values.dtype)
-    for g in range(row_splits.shape[0] - 1):
+
+    def sort_group(g):
         start, end = row_splits[g], row_splits[g + 1]
         out[start:end] = np.sort(initial_values[order[start:end]])
+
+    with ThreadPoolExecutor(host_threads()) as pool:
+        list(pool.map(sort_group, range(row_splits.shape[0] - 1)))
     return out
 
 
@@ -374,7 +382,7 @@ class EMDWeightRegularization(StreamingSpikeLoss):
             keys = attribute_group_keys(adaptor, self._group_by, {"<recurrent>": (
                 adaptor._target_tf_ids, adaptor._source_tf_ids, adaptor._edge_type_ids,
             )})["<recurrent>"]
-            group_ids = np.unique(keys, return_inverse=True)[1].reshape(-1).astype(np.int64)
+            group_ids = unique_inverse(np.asarray(keys).reshape(-1))[1].astype(np.int64, copy=False)
         layout = None
         if getattr(rnn.cell, "_csr_master_weights", False):
             layout = rnn.cell.recurrent_master_layout
@@ -390,7 +398,7 @@ class EMDWeightRegularization(StreamingSpikeLoss):
             # sequence (and so the EMD tie-break among equal weights) is layout-free.
             order_np, row_splits_np = _build_group_order(group_ids, n_groups)
             if layout is not None:
-                order_np = np.asarray(layout.canonical_to_csr, dtype=np.int64)[order_np]
+                order_np = take(np.asarray(layout.canonical_to_csr), order_np).astype(np.int64, copy=False)
             sorted_initial_np = _sort_initial_values_by_group(
                 initial_value_np, order_np, row_splits_np
             )

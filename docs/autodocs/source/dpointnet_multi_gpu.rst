@@ -588,7 +588,11 @@ edges (for example a whole mouse cortex):
   allocate several full-size temporaries per weight vector (Keras 3 only).
   ``"host_slots": true`` keeps the momentum and velocity of those weights in host
   memory (each chunk is updated on the device and written back; values are
-  unchanged). Host slots support one replica.
+  unchanged). Host slots support one replica. FP32 chunks are read and written
+  through the compact library's copy-free operators when it is built: TensorFlow's
+  ``ResourceGather``/``ResourceStridedSliceAssign`` would switch the master to
+  copy-on-read, after which every dense read (each rollout step's projection)
+  copies the whole variable.
 * ``EMDWeightRegularization`` accepts ``"group_by": {"target": [...],
   "source": [...], "edge": [...]}``: connection groups from target and source
   node attributes (node-types or node columns) and edge-types columns, for
