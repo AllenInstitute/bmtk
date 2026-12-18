@@ -144,9 +144,9 @@ materializes ``[time, batch, neurons]`` outputs and runs out of device memory fr
 4 on a V100 and at batch 32 on an H200; compact validation streams its statistics.
 
 Whole cortex (9,319,178 neurons, 8,492,400,799 recurrent and 93,191,780 background
-edges), FP32, batch 1, 1500 steps, one H200 NVL, one process: setup 1.4 h (64 CPU
-threads), updates 204-246 s, TensorFlow peak 110.1 GiB (fixed 138000 MiB pool), host
-peak 1.09 TiB. For comparison, a four-H200 neuron-partitioned run of the same network
+edges), FP32, batch 1, 1500 steps, one H200 NVL, one process: setup 1.35-1.4 h (64 CPU
+threads), updates 204-248 s, validation 24 s, epoch-end weight snapshot 5 min,
+TensorFlow peak 110.1 GiB (fixed 138000 MiB pool), host peak 1.09-1.11 TiB. For comparison, a four-H200 neuron-partitioned run of the same network
 took about 146 s per update.
 
 Setup sorts, deduplicates and permutes edge-sized host arrays with up to 64 threads
