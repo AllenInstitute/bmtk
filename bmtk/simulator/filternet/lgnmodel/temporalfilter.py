@@ -11,7 +11,8 @@ class TemporalFilter(object):
         self.kernel_data = None
 
     def imshow(self, t_range=None, threshold=0, reverse=False, rescale=False, **kwargs):
-        return self.get_kernel(t_range, threshold, reverse, rescale).imshow(**kwargs)
+        kernel = self.get_kernel(t_range, threshold, reverse, rescale)
+        return kernel.imshow(reverse=False, **kwargs)
         
     def to_dict(self):
         return {'class': (__name__, self.__class__.__name__)}
