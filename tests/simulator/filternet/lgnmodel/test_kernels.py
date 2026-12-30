@@ -1,3 +1,4 @@
+import matplotlib.pyplot as plt
 import pytest
 import numpy as np
 
@@ -28,6 +29,20 @@ def test_temporalfilter_kernel():
     assert(sum(kernel.full()) > 1.0)
     kernel.normalize()
     assert(np.isclose(sum(kernel.full()), 1.0))
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_temporalfilter_plot_times(reverse):
+    tf = TemporalFilterCosineBump(weights=[30, -20], kpeaks=[50, 100], delays=[0.0, 0.0])
+    kernel = tf.get_kernel()
+    times = kernel.t_range[kernel.t_inds]
+    ax, _ = tf.imshow(show=False, reverse=reverse)
+    try:
+        line = ax.lines[0]
+        np.testing.assert_array_equal(line.get_xdata(), -times if reverse else times)
+        np.testing.assert_array_equal(line.get_ydata(), kernel.kernel)
+    finally:
+        plt.close(ax.figure)
 
 
 def test_spatiotemporalfilter_kernel():
