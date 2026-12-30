@@ -2,7 +2,6 @@ import os
 import json
 import types
 import numpy as np
-from six import string_types
 
 from bmtk.simulator.core.sonata_reader import NodeAdaptor, SonataBaseNode, EdgeAdaptor, SonataBaseEdge
 
@@ -299,9 +298,8 @@ def find_spectrotemporal_params(node_group, node_adaptor):
         node_adaptor.sp_mod_freq = types.MethodType(return_none, node_adaptor)
 
     if 'psi' in node_group.all_columns:
+        # The value is parsed, never evaluated, by get_wavelet_params (parse_psi).
         node_adaptor.psi = types.MethodType(lambda self, node: node['psi'], node_adaptor)
-        if isinstance(node_adaptor.psi, string_types):
-            node_adaptor.psi = eval(node_adaptor.psi.replace('pi', 'np.pi'))
     else:
         node_adaptor.psi = types.MethodType(return_none, node_adaptor)
 
