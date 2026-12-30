@@ -228,3 +228,25 @@ def test_chunked_adam_host_slots_under_one_gpu_mirrored_strategy():
         np.testing.assert_array_equal(a, b)
     assert all("GPU" in place for place in device_places), device_places
     assert all("CPU" in place for place in host_places), host_places
+
+
+def test_chunked_adam_avoids_loaded_but_incompatible_operators(monkeypatch):
+    """A library built for another GPU, or disabled by the environment, must not be used."""
+    from types import SimpleNamespace
+    from bmtk.simulator.dpointnet.custom_ops import compact_inference_ops
+
+    def unusable(*args, **kwargs):
+        raise AssertionError("An unusable operator was called.")
+
+    monkeypatch.setattr(compact_inference_ops, "_OPS", SimpleNamespace(
+        compact_resource_gather=unusable, compact_resource_assign_slice=unusable))
+    monkeypatch.setattr(compact_inference_ops, "_compatibility_error", lambda: "incompatible")
+    assert not compact_inference_ops.resource_gather_available()
+    variables, gradients = _setup(3, False)
+    reference, _ = _setup(3, False)
+    chunked, adam = ChunkedAdam(0.01, update_chunk_size=100), tf.keras.optimizers.Adam(0.01)
+    for step in gradients:
+        chunked.apply_gradients(zip(step, variables))
+        adam.apply_gradients(zip(step, reference))
+    for actual, expected in zip(variables, reference):
+        np.testing.assert_array_equal(actual.numpy(), expected.numpy())

@@ -21,12 +21,14 @@ def _write_edges(dataset, offset, values, compression, pool):
     the zero fill value), so chunk-aligned writes can be precompressed in parallel and stored with
     ``write_direct_chunk``; readers see the same values. Other cases use the normal write.
     """
-    length = int(values.size)
+    length = len(values)
     chunks = dataset.chunks
     level = _DEFAULT_GZIP_LEVEL if compression == 'gzip' else compression
     if (not isinstance(level, int) or isinstance(level, bool) or chunks is None or length == 0
+            or len(chunks) != 1 or dataset.compression != "gzip"
             or offset % chunks[0] or (offset + length != dataset.shape[0] and length % chunks[0])
-            or dataset.fillvalue != 0 or dataset.shuffle or dataset.fletcher32 or dataset.scaleoffset):
+            or dataset.fillvalue != 0 or dataset.shuffle or dataset.fletcher32
+            or dataset.scaleoffset is not None):
         dataset[offset:offset + length] = values
         return
     size = chunks[0]
@@ -35,7 +37,10 @@ def _write_edges(dataset, offset, values, compression, pool):
     def deflate(begin):
         block = values[begin:begin + size]
         if block.size < size:
-            block = np.concatenate([block, np.zeros(size - block.size, dtype=block.dtype)])
+            # np.concatenate would return native byte order; the chunk needs the dataset's.
+            padded = np.zeros(size, dtype=dataset.dtype)
+            padded[:block.size] = block
+            block = padded
         return begin, zlib.compress(block.tobytes(), level)
 
     for begin, data in pool.map(deflate, range(0, length, size)):
