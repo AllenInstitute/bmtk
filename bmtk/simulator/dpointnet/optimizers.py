@@ -323,12 +323,13 @@ class ChunkedAdam(tf.keras.optimizers.Adam):
         size = int(variable.shape[0])
         chunk = self.update_chunk_size
 
-        # With host slots (the billion-edge layout) the device master is read without switching
-        # it to copy-on-read, after which every dense read would copy it whole.
+        # The master is read and written without switching it to copy-on-read: ResourceGather or
+        # ResourceStridedSliceAssign would make every later dense read (each rollout step's
+        # projection reads it) copy the whole variable.
         copy_free = copy_free_write = None
         if self.host_slots:
             self._require_one_replica()
-        if self.host_slots and dtype == tf.float32:
+        if dtype == tf.float32:
             from .custom_ops import compact_inference_ops
 
             if compact_inference_ops.resource_gather_available():

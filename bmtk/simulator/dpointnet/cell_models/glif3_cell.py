@@ -2103,28 +2103,26 @@ class GLIF3Cell(tf.keras.layers.Layer):
             indices = np.array(
                 glif_network["synapses"]["indices"]
             )  # NOTE: These are the tf indices, not SONATA, and in the form [trg, src]
-            weights = np.array(glif_network["synapses"]["weights"])
+            # Read only below (each derived array is new), so no edge-sized copies.
+            weights = np.asarray(glif_network["synapses"]["weights"])
             dense_shape = np.array(glif_network["synapses"]["dense_shape"])
-            syn_ids = np.array(glif_network["synapses"]["syn_ids"])
-            delays = np.array(glif_network["synapses"]["delays"])
-            weights = (
-                weights / voltage_scale[self._node_type_ids[indices[:, 0]]]
-            )  # Scale down the recurrent weights
+            syn_ids = np.asarray(glif_network["synapses"]["syn_ids"])
+            delays = np.asarray(glif_network["synapses"]["delays"])
+            target_scale = voltage_scale[self._node_type_ids[indices[:, 0]]]
+            weights = weights / target_scale  # Scale down the recurrent weights
             # Per-edge factor to invert the load-time scaling on export (recover physical syn_weight):
             # physical = internal * voltage_scale[target] * lr_scale / recurrent_weight_scale.
             self._recurrent_export_factor = (
-                voltage_scale[self._node_type_ids[indices[:, 0]]]
+                target_scale
                 * lr_scale
                 / recurrent_weight_scale
             ).astype(np.float32)
-            delays = np.round(np.clip(delays, dt, self._delay_limit_ms) / dt).astype(
-                np.int32
-            )  # Use the maximum delay to clip the synaptic delays
+            del target_scale
+            # Use the maximum delay to clip the synaptic delays
             if dynamics_mode == "nest":
-                delays = time_steps(
-                    np.clip(glif_network["synapses"]["delays"], dt, self._delay_limit_ms),
-                    dt,
-                )
+                delays = time_steps(np.clip(delays, dt, self._delay_limit_ms), dt)
+            else:
+                delays = np.round(np.clip(delays, dt, self._delay_limit_ms) / dt).astype(np.int32)
             indices[:, 1] = indices[:, 1] + self._n_neurons * (
                 delays - 1
             )  # Introduce the delays in the presynaptic neuron indices

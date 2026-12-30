@@ -66,7 +66,7 @@ def _devices():
 
 
 @pytest.mark.parametrize("device", _devices())
-@pytest.mark.parametrize("batch", [1, 3, 9])
+@pytest.mark.parametrize("batch", [1, 3, 9, 16, 33])
 @pytest.mark.parametrize("scale", [1.0, 0.5])
 def test_reverse_matches_fp64_oracle(device, batch, scale):
     case = _case(np.random.default_rng(batch), batch, tf.float32)
@@ -139,7 +139,7 @@ def _forward_oracle(case):
 
 
 @pytest.mark.parametrize("device", _devices())
-@pytest.mark.parametrize("batch", [1, 3, 9])
+@pytest.mark.parametrize("batch", [1, 3, 8, 9, 16, 32, 33])
 @pytest.mark.parametrize("rows", [None, 23])
 def test_resource_ops_match_tensor_ops_and_oracle(device, batch, rows):
     from bmtk.simulator.dpointnet import compact_training
@@ -169,6 +169,42 @@ def test_resource_ops_match_tensor_ops_and_oracle(device, batch, rows):
     silent = ~np.any(case["spikes"][:, case["row_of_edge"]] > 0, axis=0)
     np.testing.assert_array_equal(gradient.numpy()[silent], case["accumulator"][silent])
     np.testing.assert_array_equal(weights.numpy(), case["weights"])
+
+
+@pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("batch", [1, 3, 17])
+def test_long_spiking_rows_match_oracle(device, batch):
+    """Rows of thousands of edges (a background input's fan-out) are split into queued chunks
+    on the GPU; currents, credit and weight gradients still equal the FP64 oracle."""
+    from bmtk.simulator.dpointnet import compact_training
+
+    rng = np.random.default_rng(31)
+    neurons, types, bases, rows = 300, 3, 4, 6
+    lengths = np.array([0, 4500, 1024, 1025, 2049, 17])
+    row_of_edge = np.repeat(np.arange(rows), lengths)
+    row_ptr = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+    target = rng.integers(0, neurons, len(row_of_edge))
+    kind = rng.integers(0, types, len(row_of_edge))
+    case = dict(spikes=(rng.random((batch, rows)) < 0.8).astype(np.float32), row_of_edge=row_of_edge,
+                target=target, kind=kind, weights=rng.normal(size=len(row_of_edge)).astype(np.float32),
+                basis=rng.normal(size=(types, bases)).astype(np.float32), neurons=neurons)
+    case["spikes"][:, 1:5] = 1.0
+    grad = rng.normal(size=(batch * neurons, bases)).astype(np.float32)
+    connectivity = {"row_ptr": tf.constant(row_ptr), "targets": tf.constant((target * types + kind).astype(np.uint32)),
+                    "n_post": neurons, "n_edges": len(row_of_edge)}
+    with tf.device(device):
+        weights = tf.Variable(case["weights"])
+        gradient = compact_training.new_gradient_variable("g")
+        compact_training.zero(gradient, len(row_of_edge))
+        currents = compact_training.currents(tf.constant(case["spikes"]), connectivity, weights, case["basis"])
+        credit = compact_training.reverse(tf.constant(case["spikes"]), tf.constant(grad), connectivity, weights,
+                                          case["basis"], tf.constant(1.0), gradient)
+    np.testing.assert_allclose(currents.numpy(), _forward_oracle(case), rtol=2e-5, atol=2e-4)
+    expected_credit, expected_weights = _oracle(case["spikes"], row_of_edge, target, kind, case["weights"],
+                                                case["basis"], grad, 1.0, np.zeros(len(row_of_edge), np.float32),
+                                                neurons)
+    np.testing.assert_allclose(credit.numpy(), expected_credit, rtol=2e-5, atol=2e-4)
+    np.testing.assert_allclose(gradient.numpy(), expected_weights, rtol=2e-5, atol=2e-4)
 
 
 def test_resource_scatter_add_accumulates_repeated_rows():
@@ -577,7 +613,7 @@ def test_compact_connectivity_tables_are_device_variables_built_without_device_c
 @pytest.mark.skipif(not tf.config.list_logical_devices("GPU"), reason="needs a GPU")
 def test_copy_free_reads_keep_dense_reads_from_copying_the_master():
     """ResourceGather makes a variable copy-on-read, so a later dense read (tf.custom_gradient reads
-    its variables) copies it whole; the compact gather, host reads and host-slot ChunkedAdam do not."""
+    its variables) copies it whole; the compact gather, host reads and ChunkedAdam do not."""
     from bmtk.simulator.dpointnet import compact_training
     from bmtk.simulator.dpointnet.optimizers import ChunkedAdam
 
@@ -600,6 +636,7 @@ def test_copy_free_reads_keep_dense_reads_from_copying_the_master():
         gradient = tf.fill([n], 0.5)
     ops.resource_gather(master, [0, 5])
     np.testing.assert_array_equal(compact_training.host_values(master, chunk=1 << 26)[:3], [1.0, 1.0, 1.0])
-    optimizer = ChunkedAdam(learning_rate=0.1, update_chunk_size=1 << 24, host_slots=True)
-    tf.function(lambda: optimizer.apply_gradients([(gradient, master)]))()
-    assert dense_read_extra(master.value) < 0.05
+    for host_slots in (True, False):
+        optimizer = ChunkedAdam(learning_rate=0.1, update_chunk_size=1 << 24, host_slots=host_slots)
+        tf.function(lambda: optimizer.apply_gradients([(gradient, master)]))()
+        assert dense_read_extra(master.value) < 0.05, host_slots

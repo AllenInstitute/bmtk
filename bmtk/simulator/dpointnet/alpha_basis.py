@@ -8,6 +8,8 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import differential_evolution, minimize
 
+from .host_sort import present_type_ids
+
 DEFAULT_ALPHA_BASIS_TOLERANCE = 0.08012288897995931
 
 
@@ -217,7 +219,7 @@ def prepare_alpha_basis(networks, cell_params, options=None):
     records = {}
     for network in networks:
         for population in getattr(network, "_sonata_edge_pops", []):
-            for type_id in np.unique(population.type_ids):
+            for type_id in present_type_ids(population):
                 descriptor = population.types_table[type_id]
                 filename = Path(descriptor["dynamics_params"])
                 if filename not in records:

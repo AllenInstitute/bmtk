@@ -12,11 +12,14 @@ returns dense source credit (silent rows included) and accumulates the FP32 weig
 gradient in place. Only the direct recorded adjoint trains this layout.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import tensorflow as tf
 from tensorflow.python.eager import tape as _tape
 
 from .custom_ops import compact_inference_ops
+from .host_sort import host_threads, stable_argsort
 
 
 COMPACT_LAYOUT = "compact"
@@ -66,16 +69,20 @@ def build_compact_connectivity(indices, syn_ids, n_rows, n_post, n_types):
                 or int(rows.max()) >= n_rows or int(syn_ids.min()) < 0 or int(syn_ids.max()) >= n_types):
             raise ValueError("Compact connectivity index outside its target, row or type range.")
         row_keys = rows.astype(np.uint32 if n_rows <= np.iinfo(np.uint32).max else np.int64, copy=False)
-        order = np.argsort(row_keys, kind="stable").astype(np.int64, copy=False)
+        order = stable_argsort(row_keys).astype(np.int64, copy=False)
         del row_keys
         counts = np.bincount(rows, minlength=n_rows).astype(np.int64, copy=False)
         packed = np.empty(n_edges, np.uint32)
         chunk = 1 << 24
-        for start in range(0, n_edges, chunk):
+
+        def pack(start):
             part = order[start:start + chunk]
             packed[start:start + chunk] = (
                 targets[part].astype(np.uint64) * np.uint64(n_types) + syn_ids[part].astype(np.uint64)
             ).astype(np.uint32)
+
+        with ThreadPoolExecutor(host_threads()) as pool:
+            list(pool.map(pack, range(0, n_edges, chunk)))
     else:
         order = np.zeros(0, np.int64)
         counts = np.zeros(n_rows, np.int64)
