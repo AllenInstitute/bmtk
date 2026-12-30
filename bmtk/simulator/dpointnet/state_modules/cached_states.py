@@ -134,4 +134,5 @@ class CachedInitState:
                 )
         if append_penalty:
             init_state = tuple(init_state) + (penalty_state,)
-        return init_state
+        # Keras can not take NumPy states in a call together with tensor inputs.
+        return tuple(tf.convert_to_tensor(state) for state in init_state)
