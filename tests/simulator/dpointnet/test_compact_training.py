@@ -207,6 +207,30 @@ def test_long_spiking_rows_match_oracle(device, batch):
     np.testing.assert_allclose(gradient.numpy(), expected_weights, rtol=2e-5, atol=2e-4)
 
 
+@pytest.mark.skipif(not tf.config.list_logical_devices("GPU"), reason="needs a GPU")
+def test_gpu_long_row_queue_stays_bounded_for_overlapping_rows():
+    """Directly supplied rows that overlap can reserve more chunks than the queue holds: the
+    partly fitting and the fully rejected rows are still walked completely, and only once."""
+    from bmtk.simulator.dpointnet import compact_training
+
+    rng = np.random.default_rng(5)
+    neurons, types, edges = 50, 2, 2049
+    row_ptr = np.array([0, 1025, 0, 2049, 0, 2049], np.int64)  # capacity 2; rows 1 and 3 are skipped
+    target, kind = rng.integers(0, neurons, edges), rng.integers(0, types, edges)
+    weights = rng.normal(size=edges).astype(np.float32)
+    basis = rng.normal(size=(types, 3)).astype(np.float32)
+    connectivity = {"row_ptr": tf.constant(row_ptr), "targets": tf.constant((target * types + kind).astype(np.uint32)),
+                    "n_post": neurons, "n_edges": edges}
+    expected = np.zeros((neurons, 3))
+    for start, stop in ((0, 1025), (0, 2049), (0, 2049)):
+        np.add.at(expected, target[start:stop], weights[start:stop, None].astype(np.float64) * basis[kind[start:stop]])
+    with tf.device("/GPU:0"):
+        variable = tf.Variable(weights)
+        for _ in range(5):
+            currents = compact_training.currents(tf.ones([1, 5]), connectivity, variable, basis)
+            np.testing.assert_allclose(currents.numpy(), expected, rtol=2e-5, atol=2e-4)
+
+
 def test_resource_scatter_add_accumulates_repeated_rows():
     from bmtk.simulator.dpointnet import compact_training
 
@@ -436,6 +460,45 @@ def _compact_engine(loss_groups, approach="single", batch_size=32, **engine_opti
     engine._inputs_sig_factory = SimpleNamespace(build=lambda ys: ys, lu_tables=[{} for _ in loss_groups])
     engine.set_optimizer(tf.keras.optimizers.Adam(0.001, epsilon=1e-11))
     return cell, tuple(states), engine
+
+
+@pytest.mark.skipif(not tf.config.list_logical_devices("GPU"), reason="needs a GPU")
+def test_compact_build_frees_the_edges_handed_out_before_it(float32_policy, monkeypatch):
+    """A loss created before the build keeps ``rnn.recurrent_network``, and the adaptor caches
+    its edges: neither may keep the canonical edge arrays alive during training."""
+    from test_compact_inference import FixtureNetwork, NetworkAdaptor, RNN, SimulationConfig
+    from test_precision_credit import make_cell
+
+    network, inputs, params = make_cell("nest", selective=False, return_spec=True,
+                                        hard_reset_gradient_mode="soft_surrogate", **STATE_OPTIONS)
+    for name in [name for name in params if name.startswith("use_")] + ["acceleration_profile", "batch_size"]:
+        params.pop(name, None)
+    inputs["drive"]["input_type"] = "spikes"
+    released = []
+
+    class Recurrent(FixtureNetwork):
+        def release_edge_cache(self):
+            released.append(True)
+
+    recurrent = Recurrent(network, "recurrent", "recurrent")
+    external = FixtureNetwork(inputs["drive"], "drive", "input")
+    monkeypatch.setattr(NetworkAdaptor, "from_dict", lambda _: ([recurrent], [external]))
+    rnn = RNN.from_config(SimulationConfig({
+        "run": {"batch_size": 2, "seq_len": 3, "dtype": "float32"},
+        "rnn_cell_params": dict(params, cell_model="GLIF3", recurrent_layout="compact"),
+        "networks": {}, "components": {}, "inputs": {}, "inference": {"inputs": []},
+    }))
+    held = rnn.recurrent_network
+    assert "synapses" in held
+    rnn.build(training=True)
+    assert rnn.cell._compact_training
+    assert "synapses" not in held and "synapses" not in rnn.recurrent_network
+    assert held["n_nodes"] == rnn.recurrent_network["n_nodes"]
+    assert released == [True]
+    # The adaptor's own dict is untouched, so the network can be built again.
+    assert "synapses" in network
+    rnn.build(training=True, rebuild=True)
+    assert rnn.cell._compact_training and released == [True, True]
 
 
 def _recurrent_index(cell, engine):

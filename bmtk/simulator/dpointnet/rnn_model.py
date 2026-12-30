@@ -430,7 +430,8 @@ class RNN:
             return self._built_recurrent_net
 
         for network in self._recurrent_networks.values():
-            self._built_recurrent_net = network.to_dict()
+            # A copy: a compact build removes the edges from it, not from the adaptor's own dict.
+            self._built_recurrent_net = dict(network.to_dict())
 
         return self._built_recurrent_net
 
@@ -563,6 +564,7 @@ class RNN:
                 net._synaptic_dyn_params()
 
         # Force rebuild of recurrent network dict (don't use cached version)
+        exposed_recurrent_net = self._built_recurrent_net
         self._built_recurrent_net = None
         external_input_networks = [i for i in self._input_networks.values() if i.n_spiking_nodes > 0]
         n_spiking_inputs = sum(i.n_spiking_nodes for i in external_input_networks)
@@ -758,6 +760,14 @@ class RNN:
                 self._built_recurrent_net = {
                     key: value for key, value in self._built_recurrent_net.items() if key != "synapses"}
                 network = None
+                # Losses created before this build keep the dict they were given, and the adaptor
+                # caches its edges for the rebuild; either would keep the arrays in host memory.
+                if isinstance(exposed_recurrent_net, dict):
+                    exposed_recurrent_net.pop("synapses", None)
+                for adaptor in self._recurrent_networks.values():
+                    release = getattr(adaptor, "release_edge_cache", None)
+                    if release is not None:
+                        release()
             for loss in getattr(self, "_online_voltage_losses", ()):
                 loss.build(self._cell)
             self.zero_state, state_names = self._cell.zero_state(self.batch_size, self.dtype, with_names=True)

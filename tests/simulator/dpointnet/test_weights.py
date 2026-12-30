@@ -205,6 +205,138 @@ def test_recurrent_rebuild_reuses_edges_and_refreshes_synapse_ids(tmp_path):
         np.sort(third["indices"], axis=0), np.sort(2 - first["indices"], axis=0))
 
 
+def _typed_adaptor(tmp_path, edge_types, populations):
+    """A recurrent adaptor over real SONATA files, weights and delays set by edge type."""
+    import json
+    from bmtk.utils import sonata
+
+    for index, _ in enumerate(edge_types):
+        (tmp_path / f"syn{index}.json").write_text(json.dumps({"basis_weights": [1.0]}))
+    pd.DataFrame({
+        "edge_type_id": edge_types,
+        "dynamics_params": [str(tmp_path / f"syn{index}.json") for index in range(len(edge_types))],
+        "syn_weight": 11.0 + np.arange(len(edge_types)),
+        "delay": 1.0 + np.arange(len(edge_types)),
+    }).to_csv(tmp_path / "types.csv", sep=" ", index=False)
+    with h5py.File(tmp_path / "edges.h5", "w") as handle:
+        for name, type_ids in populations.items():
+            count = len(type_ids)
+            edges = handle.create_group(f"edges/{name}")
+            for key in ("source_node_id", "target_node_id"):
+                edges[key] = np.arange(count) % 3
+                edges[key].attrs["node_population"] = "v1"
+            edges["edge_type_id"] = np.asarray(type_ids, np.int64)
+            edges["edge_group_id"] = np.zeros(count, int)
+            edges["edge_group_index"] = np.arange(count)
+            if count:
+                edges.create_group("0")
+    sonata_file = sonata.File(data_files=str(tmp_path / "edges.h5"), data_type_files=str(tmp_path / "types.csv"))
+    adaptor = object.__new__(SONATANetwork)
+    NetworkAdaptor.__init__(adaptor, "v1", "recurrent")
+    adaptor._sonata_node_pop = SimpleNamespace(
+        node_ids=np.arange(3), type_ids=np.ones(3, dtype=int),
+        to_dataframe=lambda: pd.DataFrame({"node_id": np.arange(3)}))
+    adaptor._sonata_edge_pops = [sonata_file.edges[name] for name in populations]
+    adaptor.id_maps = SimpleNamespace(bmtk2tf_id_map=lambda population: np.arange(3))
+    adaptor._cache_file = adaptor._basis_weights = None
+    adaptor._dynamics_params_lu = {
+        key: [1.0] for key in ("V_th", "g", "E_L", "asc_decay", "C_m", "V_reset", "t_ref", "asc_amps")}
+    adaptor._dynamics_params_lu["node_type_id"] = [1]
+    return adaptor
+
+
+@pytest.fixture
+def fresh_synapse_table():
+    SONATANetwork.reset_global_syn_id_mapping()
+    yield
+    SONATANetwork.reset_global_syn_id_mapping()
+
+
+def test_recurrent_population_without_edges_is_loaded(tmp_path, fresh_synapse_table):
+    adaptor = _typed_adaptor(tmp_path, [10, 11], {"first": [10, 11], "empty": []})
+    synapses = adaptor.to_dict()["synapses"]
+    np.testing.assert_array_equal(synapses["weights"], [11.0, 12.0])
+    np.testing.assert_array_equal(synapses["syn_ids"], [0, 1])
+
+
+def test_empty_population_does_not_replace_a_lookup_of_the_same_name(tmp_path, fresh_synapse_table):
+    (tmp_path / "other").mkdir()
+    adaptor = _typed_adaptor(tmp_path, [10, 11], {"same": [10, 11]})
+    adaptor._sonata_edge_pops += _typed_adaptor(tmp_path / "other", [10], {"same": []})._sonata_edge_pops
+    np.testing.assert_array_equal(adaptor.to_dict()["synapses"]["syn_ids"], [0, 1])
+
+
+@pytest.mark.parametrize("column, value", [("syn_weight", 25.0), ("delay", 8.0)])
+def test_recurrent_rebuild_follows_edited_edge_types(tmp_path, fresh_synapse_table, column, value):
+    adaptor = _typed_adaptor(tmp_path, [10, 11], {"first": [10, 11]})
+    key = "weights" if column == "syn_weight" else "delays"
+    before = adaptor.to_dict()["synapses"][key]
+    assert adaptor.to_dict()["synapses"][key] is before
+    adaptor._sonata_edge_pops[0].types_table.to_dataframe().loc[10, column] = value
+    np.testing.assert_array_equal(adaptor.to_dict()["synapses"][key], [value, before[1]])
+
+
+def test_released_edge_cache_frees_the_edge_arrays(tmp_path, fresh_synapse_table):
+    """The cache is the only owner left once the compact cell is built (16 bytes per edge)."""
+    import gc
+    import weakref
+
+    adaptor = _typed_adaptor(tmp_path, [10, 11], {"first": [10, 11]})
+    synapses = adaptor.to_dict()["synapses"]
+    arrays = [weakref.ref(synapses[key]) for key in ("indices", "weights", "delays")]
+    del synapses
+    adaptor.release_edge_cache()
+    gc.collect()
+    assert [array() for array in arrays] == [None, None, None]
+    np.testing.assert_array_equal(adaptor._edge_type_ids, [10, 11])
+    np.testing.assert_array_equal(adaptor.to_dict()["synapses"]["weights"], [11.0, 12.0])
+
+
+def test_edge_type_ids_beyond_uint32_are_rejected(tmp_path, fresh_synapse_table):
+    adaptor = _typed_adaptor(tmp_path, [1, 2**32 + 1], {"first": [1, 2**32 + 1]})
+    with pytest.raises(ValueError, match="edge_type_id values outside"):
+        adaptor.to_dict()
+
+
+def test_more_synapse_types_than_uint8_are_rejected(tmp_path, fresh_synapse_table):
+    types = list(range(1, 258))
+    adaptor = _typed_adaptor(tmp_path, types, {"first": types[:256]})
+    np.testing.assert_array_equal(np.sort(adaptor.to_dict()["synapses"]["syn_ids"]), np.arange(256))
+    (tmp_path / "more").mkdir()
+    SONATANetwork.reset_global_syn_id_mapping()
+    adaptor = _typed_adaptor(tmp_path / "more", types, {"first": types})
+    with pytest.raises(ValueError, match="more than 256 distinct"):
+        adaptor.to_dict()
+
+
+@pytest.mark.parametrize("options", [
+    dict(dtype=">i4", compression="gzip"),
+    dict(dtype="<i4", compression="gzip", scaleoffset=0),
+    dict(dtype="<i4", compression="lzf"),
+    dict(dtype="<i4"),
+])
+def test_edge_writer_matches_a_normal_write(tmp_path, options):
+    from concurrent.futures import ThreadPoolExecutor
+    from bmtk.simulator.dpointnet.weights import _write_edges
+
+    values = np.arange(6, dtype=np.int32)
+    with h5py.File(tmp_path / "out.h5", "w") as handle, ThreadPoolExecutor(2) as pool:
+        dataset = handle.create_dataset("x", (6,), chunks=(4,), **options)
+        _write_edges(dataset, 0, values, "gzip", pool)
+        np.testing.assert_array_equal(dataset[()], values)
+
+
+def test_edge_writer_writes_only_the_given_rows_of_a_2d_dataset(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from bmtk.simulator.dpointnet.weights import _write_edges
+
+    with h5py.File(tmp_path / "out.h5", "w") as handle, ThreadPoolExecutor(2) as pool:
+        dataset = handle.create_dataset("x", (6, 2), dtype="i4", chunks=(2, 2), compression="gzip")
+        _write_edges(dataset, 1, np.array([[1, 2]]), "gzip", pool)
+        _write_edges(dataset, 4, np.array([[3, 4], [5, 6]]), "gzip", pool)
+        np.testing.assert_array_equal(dataset[()], [[0, 0], [1, 2], [0, 0], [0, 0], [3, 4], [5, 6]])
+
+
 @pytest.mark.parametrize("compression", ["gzip", 3, "lzf", None])
 @pytest.mark.parametrize("two_sources", [False, True])
 def test_streamed_export_writes_file_order_edges(tmp_path, monkeypatch, compression, two_sources):
@@ -278,7 +410,7 @@ def test_direct_chunk_writes_hold_the_h5py_lock():
         thread.join()
 
     dataset = SimpleNamespace(chunks=(4,), shape=(10,), dtype=np.int64, fillvalue=0, shuffle=False,
-                              fletcher32=False, scaleoffset=None,
+                              fletcher32=False, scaleoffset=None, compression="gzip",
                               id=SimpleNamespace(write_direct_chunk=write_direct_chunk))
     with ThreadPoolExecutor(2) as pool:
         _write_edges(dataset, 0, np.arange(10), "gzip", pool)

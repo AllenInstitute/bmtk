@@ -124,7 +124,7 @@ def resource_scatter_add(variable, rows, values, n_edges):
 
 
 def resource_gather_available():
-    return (_OPS is not None and hasattr(_OPS, "compact_resource_gather")
+    return (available() and hasattr(_OPS, "compact_resource_gather")
             and hasattr(_OPS, "compact_resource_assign_slice"))
 
 

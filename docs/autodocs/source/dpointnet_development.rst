@@ -420,6 +420,17 @@ Compare packed-key paths with independent tuple/lexsort references and test
 overflow, signed, floating and empty cases. These optimizations require no user
 configuration or persistent cache and do not change model/RNG initialization.
 
+The recurrent adaptor caches its sorted edge arrays so that the rebuild in
+``RNN.build`` does not read the SONATA files twice. It reads them again when the
+id maps or the edge-type weights or delays change. Once a compact cell is built,
+``RNN.build`` calls ``release_edge_cache()`` and removes ``"synapses"`` from any
+network dict handed out before the build (losses keep that dict), which frees about
+17 bytes of host memory per edge. Losses must read edge endpoints from the adaptor.
+
+Edge-type ids are stored as ``uint32`` and synapse-type ids as ``uint8``.
+Construction raises for an ``edge_type_id`` outside that range and for more than
+256 distinct synaptic ``dynamics_params`` files across all networks.
+
 Compatibility implementation
 ----------------------------
 

@@ -76,6 +76,19 @@ def _lookup_by_index(series, keys):
     return values[positions]
 
 
+_MAX_EDGE_TYPE_ID = np.iinfo(np.uint32).max
+_MAX_SYNAPSE_TYPES = np.iinfo(np.uint8).max + 1
+
+
+def _check_edge_type_ids(edge_pop, type_ids):
+    """Edge-type ids are stored as uint32 and synapse-type ids as uint8: refuse to wrap them."""
+    if len(type_ids) and (int(np.min(type_ids)) < 0 or int(np.max(type_ids)) > _MAX_EDGE_TYPE_ID):
+        raise ValueError(
+            f"Edge population {edge_pop.name!r} has edge_type_id values outside 0..{_MAX_EDGE_TYPE_ID}, "
+            "which DPointNet does not support; renumber its edge types."
+        )
+
+
 def lex_sort_indices_np(indices, *arrays):
     sorted_ind = lex_sort_order_np(indices)
     sorted_arrays = list(map(lambda arr: arr[sorted_ind], [indices, *arrays]))
@@ -675,8 +688,13 @@ class SONATANetwork(NetworkAdaptor):
                 'param_paths': []
             }
 
+            # A population without edges still gets a lookup, but never replaces one: populations
+            # from different files can share a name.
+            data_table.setdefault(edge_pop.name, _data_table)
             edge_types_table = edge_pop.types_table
-            for etid in present_type_ids(edge_pop):
+            type_ids = present_type_ids(edge_pop)
+            _check_edge_type_ids(edge_pop, type_ids)
+            for etid in type_ids:
                 dyn_params_path = edge_types_table[etid]['dynamics_params']
                 dyn_params_idx = dynamic_params_idx_lu.get(dyn_params_path, None)
                 # dyn_params_dict = dynamic_params_lu.get(dyn_params_path, None)
@@ -695,6 +713,11 @@ class SONATANetwork(NetworkAdaptor):
                             dyn_params_dict['basis_weights'] = self._basis_weights[basis_name]
 
                     dyn_params_idx = len(ordered_dyn_param_dicts)
+                    if dyn_params_idx >= _MAX_SYNAPSE_TYPES:
+                        raise ValueError(
+                            f"The networks use more than {_MAX_SYNAPSE_TYPES} distinct synaptic "
+                            "dynamics_params files, which DPointNet does not support."
+                        )
                     dynamic_params_idx_lu[dyn_params_path] = dyn_params_idx
                     ordered_dyn_param_dicts.append(dyn_params_dict)
 
@@ -776,19 +799,24 @@ class SONATANetwork(NetworkAdaptor):
     def _sorted_recurrent_edges(self):
         """Canonically sorted edge arrays, read once per adaptor and id mapping.
 
-        They depend only on the SONATA files and the TF id maps, not on the synaptic
-        dynamics table, so the rebuild ``RNN.build`` forces reuses them (read only).
+        They depend only on the SONATA files, the edge-type weights and delays and the TF id
+        maps, not on the synaptic dynamics table, so the rebuild ``RNN.build`` forces reuses
+        them (read only). ``release_edge_cache`` drops them once they are no longer needed.
         """
         maps = [
             (self.id_maps.bmtk2tf_id_map(edge_pop.source_population),
              self.id_maps.bmtk2tf_id_map(edge_pop.target_population))
             for edge_pop in self._sonata_edge_pops
         ]
+        type_values = []
+        for edge_pop in self._sonata_edge_pops:
+            table = edge_pop.types_table.to_dataframe()
+            type_values.append(table[[c for c in ("syn_weight", "delay") if c in table.columns]].copy())
         cached = getattr(self, "_recurrent_edge_cache", None)
         if cached is not None and len(cached["maps"]) == len(maps) and all(
             np.array_equal(a, c) and np.array_equal(b, d)
             for (a, b), (c, d) in zip(maps, cached["maps"])
-        ):
+        ) and all(a.equals(b) for a, b in zip(type_values, cached["type_values"])):
             return cached
 
         n_edges = 0
@@ -845,6 +873,7 @@ class SONATANetwork(NetworkAdaptor):
         sort_order = lex_sort_order_np(indices)
         cache = {
             "maps": [(np.array(a), np.array(b)) for a, b in maps],
+            "type_values": type_values,
             "indices": take(indices, sort_order),
             "weights": take(weights, sort_order),
             "delays": take(delays, sort_order),
@@ -860,6 +889,10 @@ class SONATANetwork(NetworkAdaptor):
                 value.setflags(write=False)
         self._recurrent_edge_cache = cache
         return cache
+
+    def release_edge_cache(self):
+        """Drop the cached edge arrays; a later build reads the SONATA files again."""
+        self._recurrent_edge_cache = None
 
     def _recurrent_node_type_ids(self):
         """Per-neuron index into the node-type parameter tables, in TF order."""

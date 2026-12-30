@@ -36,23 +36,32 @@ __global__ void CompactPairCurrents(const T* spikes, const int64_t* ptr, const u
       const int64_t item = base + source, row = item % rows, slot = item / rows;
       const int64_t begin = ptr[row], end = ptr[row + 1];
       if (begin < 0 || begin > end || end > edges) continue;
-      int64_t stop = end;
+      // Edges [begin, stop) and [tail, end) are walked here, the chunks between them are queued.
+      int64_t stop = end, tail = end;
       if (queue != nullptr && end - begin > kCompactRowChunk) {
         const int64_t extra = (end - begin - 1) / kCompactRowChunk;
         unsigned long long position = 0;
         if (lane == 0) position = atomicAdd(queue_count, static_cast<unsigned long long>(extra));
         position = __shfl_sync(0xffffffffu, position, 0);
-        // capacity bounds the sum of extras (see LaunchCompactCurrents); never exceeded.
-        if (static_cast<int64_t>(position) + extra <= capacity) {
-          for (int64_t j = lane; j < extra; j += 32) {
-            queue[2 * (position + j)] = item;
-            queue[2 * (position + j) + 1] = begin + (j + 1) * kCompactRowChunk;
-          }
-          stop = begin + kCompactRowChunk;
+        // capacity bounds the sum of extras for valid rows (see LaunchCompactCurrents). Rows
+        // that overlap in directly supplied tensors can exceed it: every entry below capacity
+        // is still written by the row that reserved it, and the rest is walked here.
+        const int64_t room = capacity - static_cast<int64_t>(position);
+        const int64_t fit = room < 0 ? 0 : min(room, extra);
+        for (int64_t j = lane; j < fit; j += 32) {
+          queue[2 * (position + j)] = item;
+          queue[2 * (position + j) + 1] = begin + (j + 1) * kCompactRowChunk;
         }
+        stop = begin + kCompactRowChunk;
+        tail = min(end, stop + fit * kCompactRowChunk);
       }
       float* out = sums + slot * pairs;
-      for (int64_t edge = begin + lane; edge < stop; edge += 32) {
+      for (int64_t edge = begin + lane; edge < end; edge += 32) {
+        if (edge >= stop) {
+          edge += tail - stop;
+          stop = end;
+          if (edge >= end) break;
+        }
         const uint32_t pair = targets[edge];
         if (pair < static_cast<uint64_t>(pairs))
           atomicAdd(out + pair, amplitude * static_cast<float>(weights[edge]));
