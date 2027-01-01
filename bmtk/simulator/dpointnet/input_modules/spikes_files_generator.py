@@ -37,6 +37,23 @@ def _read_sonata_h5_spikes(path, population):
         return np.asarray(group['node_ids'][()]), np.asarray(group['timestamps'][()])
 
 
+def timestamp_steps(timestamps, dt):
+    """Timestep of each spike time: ``floor(time / dt)``, robust for times on the dt grid.
+
+    A grid time can divide to just below its step (``0.3 / 0.1 = 2.999...``). It is moved up only
+    when it is that step's time, rounded to the stored precision; other times are not changed.
+    """
+    times = np.asarray(timestamps)
+    if np.frexp(dt)[0] == 0.5:  # a power of two (1, 0.5, 0.25 ms): the division is exact
+        return np.floor(times.astype(np.float64) / dt).astype(int)
+    quotient = times.astype(np.float64) / dt
+    nearest = np.rint(quotient)
+    on_grid = np.abs(quotient - nearest) <= 4 * np.finfo(np.float64).eps * np.abs(quotient)
+    if np.issubdtype(times.dtype, np.floating):
+        on_grid |= (nearest * dt).astype(times.dtype) == times
+    return np.where(on_grid, nearest, np.floor(quotient)).astype(int)
+
+
 def add_background_noise(spikes_table, noise_rate, dt):
     if noise_rate == 0.0:
         return spikes_table
@@ -152,7 +169,7 @@ class SpikesFilesGenerator(InputsGeneratorMod):
                         node_ids = node_ids[sort_idx]
                         timestamps = timestamps[sort_idx]
                             
-                    step_ids = np.floor(timestamps / dt).astype(int)
+                    step_ids = timestamp_steps(timestamps, dt)
                     # Duplicate (step, node) entries are summed when converted to CSR:
                     # counts with float data, a single spike with boolean data.
                     data = np.ones(len(step_ids), dtype=np.float32 if self.count_spikes else bool)

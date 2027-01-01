@@ -115,7 +115,8 @@ fragment. The important top-level fields are:
    * - ``manifest``
      - Path variables such as ``$NETWORK_DIR`` and ``$OUTPUT_DIR``.
    * - ``run``
-     - ``dt`` in milliseconds, ``seq_len`` in steps, batch size, seed and precision.
+     - ``dt`` in milliseconds (used by the cell and all inputs), ``seq_len`` in steps,
+       batch size, seed and precision.
    * - ``rnn_cell_params``
      - ``cell_model: "GLIF3Cell"``, neuron dynamics, learning derivatives and acceleration.
    * - ``components`` and ``networks``
@@ -279,15 +280,21 @@ relying on the Poisson default of 250 Hz.
 For intentional Bernoulli drive, replace ``module`` with ``bernoulli_spikes``
 and supply a scalar ``firing_rate``. Its seed behavior differs; see below.
 
-.. warning::
+``run.dt`` is the only timestep setting. The cell and every generated input use it;
+a different ``dt`` in ``rnn_cell_params`` or in an input block raises an error. Sizes
+given in timesteps, such as ``run.seq_len``, must be changed with it. A custom input
+module receives ``run.dt`` as the ``dt`` argument of ``create_generator``.
 
-   In this revision, the standard data iterator does not pass ``run.dt`` to
-   external generators. ``poisson_spikes.create_generator(dt=...)`` defaults
-   to 1 ms, and a JSON input-level ``dt`` does not override it.
-   The fragment above therefore explicitly uses ``run.dt=1.0``.
-   For another timestep, use internal Poisson or a custom external-input path
-   that passes the matching timestep. Bernoulli also defaults to 1 ms, but
-   supports an input-level ``dt`` override; set it to match ``run.dt``.
+The LGN generator (``lgn_tf``) and the losses ``OrientationSelectivityLoss``,
+``SpikeRateDistributionTarget`` and ``SynchronizationLoss`` assume 1-ms steps and
+raise for any other ``run.dt``.
+
+.. note::
+
+   Earlier versions did not pass ``run.dt`` to the cell or to the external Poisson,
+   Bernoulli and spike-file generators, which then used 1 ms. Repeat simulations
+   that set ``run.dt`` to another value without also setting
+   ``rnn_cell_params.dt``. Runs with ``run.dt=1.0`` are unaffected.
 
 Configure internal Poisson BKG
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

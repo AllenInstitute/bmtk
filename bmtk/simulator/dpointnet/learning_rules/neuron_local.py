@@ -3,6 +3,7 @@ import tensorflow as tf
 from .. import large_tensors
 
 from .eprop import EPropLearningRule
+from ..tf_utils import step_times_ms
 
 
 def _find_target(targets, key):
@@ -173,7 +174,7 @@ class NeuronLocalThreeFactorLearningRule(EPropLearningRule):
             readout_mask = readout_mask[tf.newaxis, :]
 
         dt = tf.cast(self.rnn._cell._dt, tf.float32)
-        time_ms = tf.cast(tf.range(seq_len), tf.float32) * dt
+        time_ms = step_times_ms(tf.range(seq_len), dt)
         response_start = self.cue_duration_ms + delays
         response_mask = tf.logical_and(
             time_ms[tf.newaxis, :] >= response_start[:, tf.newaxis],
@@ -195,7 +196,7 @@ class NeuronLocalThreeFactorLearningRule(EPropLearningRule):
         else:
             signal = tf.cast(pseudo_derivative, tf.float32)
         seq_len = tf.shape(signal, out_type=tf.int32)[1]
-        time_ms = tf.cast(tf.range(seq_len), tf.float32) * dt
+        time_ms = step_times_ms(tf.range(seq_len), dt)
         cue_mask = tf.cast(
             time_ms[tf.newaxis, :, tf.newaxis] < self.cue_duration_ms,
             tf.float32,
@@ -336,7 +337,7 @@ class NeuronLocalThreeFactorLearningRule(EPropLearningRule):
                     )
                 cue_event = tf.logical_and(
                     source_event_times >= 0,
-                    tf.cast(source_event_times, tf.float32) * dt < self.cue_duration_ms,
+                    step_times_ms(source_event_times, dt) < self.cue_duration_ms,
                 )
                 new_eligibility = (
                     decay * eligibility

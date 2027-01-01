@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import tensorflow as tf
 
-from .cell_models.nest_dynamics import time_steps
+from .cell_models.nest_dynamics import recurrent_delay_steps
 from .custom_ops import compact_inference_ops
 
 
@@ -123,13 +123,8 @@ def prepare_recurrent(network, params, dt, compute_dtype, variable_dtype):
     limit = params.get("max_delay", 5)
     maximum = float(np.max(raw_delays, initial=dt))
     maximum = maximum if limit is None or limit <= 0 else min(maximum, limit)
-    if params.get("dynamics_mode", "nest") == "nest":
-        steps = max(1, int(time_steps(maximum, dt)))
-        delays = time_steps(np.clip(raw_delays, dt, maximum), dt)
-    else:
-        maximum = int(np.round(maximum))
-        steps = maximum
-        delays = np.round(np.clip(raw_delays, dt, maximum) / dt).astype(np.int32)
+    delays, steps = recurrent_delay_steps(
+        raw_delays, maximum, dt, params.get("dynamics_mode", "nest"))
     if steps < 1 or np.any(delays < 1) or np.any(delays > steps):
         raise ValueError("Compact delay outside the allocated recurrent history.")
     rows = indices[:, 1].astype(np.int64) + (delays.astype(np.int64) - 1) * neurons

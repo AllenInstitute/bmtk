@@ -446,8 +446,8 @@ def test_max_delay_warns_only_when_it_shortens_the_recurrent_delay(mode):
         assert make_cell(mode=mode, max_delay=1.5).max_delay == 2
 
 
-def test_max_delay_warning_ignores_legacy_uncapped_millisecond_rounding():
-    # Legacy rounds the 2.4-ms limit to 2 ms with or without a cap: 2 steps either way.
+def test_max_delay_warning_ignores_a_legacy_cap_above_the_longest_delay():
+    # 2.4 ms is 3 steps of 0.8 ms with or without the 5-ms cap.
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message="max_delay=", category=RuntimeWarning)
         capped = make_cell(mode="legacy", dt=0.8, recurrent_delay=2.4, max_delay=5)

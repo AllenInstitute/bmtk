@@ -1,4 +1,5 @@
 import tensorflow as tf
+from ..tf_utils import step_times_ms
 
 
 def _find_target(targets, key):
@@ -29,7 +30,7 @@ def population_rate_logits(
 ):
     spikes = tf.cast(spikes, tf.float32)
     delays_ms = tf.reshape(tf.cast(delays_ms, tf.float32), [-1])
-    time_ms = tf.cast(tf.range(tf.shape(spikes)[1]), tf.float32) * dt_ms
+    time_ms = step_times_ms(tf.range(tf.shape(spikes)[1]), dt_ms)
     starts = cue_duration_ms + delays_ms
     response_mask = tf.logical_and(
         time_ms[tf.newaxis, :] >= starts[:, tf.newaxis],

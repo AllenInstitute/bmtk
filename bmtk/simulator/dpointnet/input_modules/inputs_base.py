@@ -1,8 +1,12 @@
 import tensorflow as tf
 
+from .._options import require_run_timestep
+
 
 class InputsGeneratorMod:
     def __init__(self, rnn, name, input_network, **kwargs):
+        if getattr(rnn, "dt", None) is not None:
+            require_run_timestep(kwargs.get("dt"), rnn.dt, f'Input "{name}"')
         self.rnn = rnn
         self.name = name
         self.input_network = input_network

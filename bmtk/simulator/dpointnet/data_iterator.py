@@ -1,7 +1,26 @@
+import inspect
+import warnings
+
 import tensorflow as tf
 from concurrent.futures import ThreadPoolExecutor
 
 from bmtk.simulator.dpointnet.input_modules import InputsGeneratorMod
+
+
+def _generator_dt(mod):
+    """``{"dt": run.dt}`` for an input module whose ``create_generator`` takes a timestep."""
+    dt = getattr(getattr(mod, "rnn", None), "dt", None)
+    if dt is None:
+        return {}
+    parameters = inspect.signature(mod.create_generator).parameters
+    if "dt" in parameters or any(
+            value.kind is inspect.Parameter.VAR_KEYWORD for value in parameters.values()):
+        return {"dt": float(dt)}
+    if float(dt) != 1.0:
+        warnings.warn(
+            f"{type(mod).__name__}.create_generator takes no dt argument; it must generate "
+            f"input for run.dt={dt} ms itself.", RuntimeWarning, stacklevel=2)
+    return {}
 
 
 class DataIterator:
@@ -96,7 +115,7 @@ class DataIterator:
             and tf.executing_eagerly()
         ):
             return recoverable_iterator(seq_len, batch_size)
-        generator = mod.create_generator(seq_len=seq_len)
+        generator = mod.create_generator(seq_len=seq_len, **_generator_dt(mod))
         return (
             None
             if generator is None

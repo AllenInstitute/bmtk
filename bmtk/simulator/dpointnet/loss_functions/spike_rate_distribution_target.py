@@ -1,5 +1,6 @@
 import os
 import tensorflow as tf
+from .._options import require_one_ms_timestep
 from ..spike_summary import SpikeSummary
 import numpy as np
 import pandas as pd
@@ -25,6 +26,7 @@ class SpikeRateDistributionTarget(StreamingSpikeLoss):
             annulus_loss_weight=0.0,
             **kwargs
         ):
+        require_one_ms_timestep(rnn, type(self).__name__)
         self._rnn = rnn
         self._network = rnn.recurrent_network
         self._rate_cost = rate_cost

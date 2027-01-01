@@ -8,6 +8,7 @@ from queue import SimpleQueue
 
 from bmtk.simulator.dpointnet.lgn_tf.lgn import LGN
 from bmtk.simulator.dpointnet.io_tools import io
+from .._options import require_one_ms_timestep
 from .inputs_base import InputsGeneratorMod
 
 
@@ -17,6 +18,7 @@ class LGNGenerator(InputsGeneratorMod):
         # self.rnn = rnn
         # self.name = name
         # self.input_network = input_network
+        require_one_ms_timestep(rnn, "The LGN generator")
         self.stimulus_type = kwargs['stimulus_type']
         self.stimulus_opts = kwargs['stimulus_options']
         self.row_size = self.stimulus_opts['row_size']

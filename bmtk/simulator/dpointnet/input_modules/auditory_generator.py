@@ -13,6 +13,7 @@ import tensorflow as tf
 
 from bmtk.simulator.filternet.lgnmodel.waveletfilter import WaveletFilter
 from bmtk.simulator.dpointnet.id_maps import TFIDMap
+from .._options import timestep_ms
 from .inputs_base import InputsGeneratorMod
 
 
@@ -316,7 +317,7 @@ class AuditoryGenerator(InputsGeneratorMod):
             with np.load(path, allow_pickle=False) as data:
                 spec = np.asarray(data["spectrogram"], dtype=np.float32)
                 freq = np.asarray(data["frequencies"], dtype=float)
-                dt = float(data["dt_ms"])
+                dt = float(timestep_ms(data["dt_ms"][()]))
             if (
                 spec.ndim != 2
                 or spec.shape[0] == 0
@@ -332,7 +333,7 @@ class AuditoryGenerator(InputsGeneratorMod):
                 raise ValueError("All stimuli must share dt_ms and frequencies.")
             self.dt_ms, self.frequencies = dt, freq
             self.spectrograms.append(spec)
-        model_dt = float(getattr(rnn, "dt", self.dt_ms))
+        model_dt = float(timestep_ms(getattr(rnn, "dt", self.dt_ms)))
         if model_dt != self.dt_ms:
             raise ValueError("Spectrogram dt_ms must equal the model dt.")
         if filters_file is None:
@@ -391,7 +392,7 @@ class AuditoryGenerator(InputsGeneratorMod):
     def create_generator(self, seq_len, dt=None, dtype=tf.float32):
         if not isinstance(seq_len, int) or seq_len <= 0:
             raise ValueError("seq_len must be a positive integer.")
-        if dt is not None and dt != self.dt_ms:
+        if dt is not None and timestep_ms(dt) != self.dt_ms:
             raise ValueError("Generator dt must equal spectrogram dt_ms.")
         if any(
             s + seq_len > len(x) for s in self.window_starts for x in self.spectrograms

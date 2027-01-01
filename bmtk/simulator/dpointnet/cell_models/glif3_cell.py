@@ -12,6 +12,8 @@ from .._options import UNSET, resolve_renamed_option, validate_bool_option, warn
 from .nest_dynamics import (
     integration_coefficients,
     active_update,
+    legacy_delay_steps,
+    recurrent_delay_steps,
     spike_reset,
     time_steps,
 )
@@ -1858,25 +1860,18 @@ class GLIF3Cell(tf.keras.layers.Layer):
         )  # expand the dimension for processing different receptor types
 
         network_max_delay = np.max(glif_network["synapses"]["delays"], initial=dt)
-        if max_delay is None or max_delay <= 0:
-            self.max_delay = int(np.round(network_max_delay))
-        else:
-            self.max_delay = int(np.round(np.min([network_max_delay, max_delay])))
-        self._delay_limit_ms = self.max_delay
-        if dynamics_mode == "nest":
-            self._delay_limit_ms = float(
-                network_max_delay
-                if max_delay is None or max_delay <= 0
-                else min(network_max_delay, max_delay)
-            )
-            self.max_delay = max(1, int(time_steps(self._delay_limit_ms, dt)))
+        self._delay_limit_ms = float(
+            network_max_delay
+            if max_delay is None or max_delay <= 0
+            else min(network_max_delay, max_delay)
+        )
+        # The spike history length in timesteps (the limit above is in ms).
+        delay_steps = time_steps if dynamics_mode == "nest" else legacy_delay_steps
+        self.max_delay = max(1, int(delay_steps(self._delay_limit_ms, dt)))
         warn_clipped_delays(
             glif_network["synapses"]["delays"], max_delay, self._delay_limit_ms,
-            (lambda ms: time_steps(ms, dt)) if dynamics_mode == "nest"
-            else (lambda ms: np.round(np.asarray(ms) / dt)),
-            # Legacy rounds even the uncapped limit to whole milliseconds.
-            uncapped_limit=network_max_delay if dynamics_mode == "nest"
-            else int(np.round(network_max_delay)),
+            lambda ms: delay_steps(ms, dt),
+            uncapped_limit=network_max_delay,
         )
 
         # Gather the neuron parameters for every neuron
@@ -2119,10 +2114,7 @@ class GLIF3Cell(tf.keras.layers.Layer):
             ).astype(np.float32)
             del target_scale
             # Use the maximum delay to clip the synaptic delays
-            if dynamics_mode == "nest":
-                delays = time_steps(np.clip(delays, dt, self._delay_limit_ms), dt)
-            else:
-                delays = np.round(np.clip(delays, dt, self._delay_limit_ms) / dt).astype(np.int32)
+            delays, _ = recurrent_delay_steps(delays, self._delay_limit_ms, dt, dynamics_mode)
             indices[:, 1] = indices[:, 1] + self._n_neurons * (
                 delays - 1
             )  # Introduce the delays in the presynaptic neuron indices

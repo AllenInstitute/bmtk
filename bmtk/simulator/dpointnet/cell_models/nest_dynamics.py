@@ -50,6 +50,23 @@ def time_steps(milliseconds, dt):
     return (ticks + step_ticks - 1) // step_ticks
 
 
+def legacy_delay_steps(milliseconds, dt):
+    """Legacy delays in timesteps: rounded to nearest, at least one, always in float64."""
+    values = np.asarray(milliseconds, dtype=np.float64)
+    return np.maximum(np.rint(values / dt), 1).astype(np.int32)
+
+
+def recurrent_delay_steps(delays, limit_ms, dt, mode):
+    """``(delay of each edge, history length)`` in timesteps, delays capped at ``limit_ms``.
+
+    The cap is applied to the integer steps. Clipping the (float32) delays in milliseconds
+    first could round the cap differently from the history length and point past the history.
+    """
+    to_steps = time_steps if mode == "nest" else legacy_delay_steps
+    history = max(1, int(to_steps(limit_ms, dt)))
+    return np.clip(to_steps(np.maximum(delays, 0), dt), 1, history), history
+
+
 def integration_coefficients(dt, capacitance, conductance, tau_basis):
     if not np.isfinite(dt) or dt <= 0:
         raise ValueError("dt must be finite and positive")
