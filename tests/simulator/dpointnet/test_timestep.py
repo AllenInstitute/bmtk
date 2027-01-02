@@ -2,6 +2,7 @@
 
 import copy
 import json
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -240,15 +241,23 @@ def test_representable_times_just_below_a_boundary_stay_in_their_step():
         np.testing.assert_array_equal(timestamp_steps(below, 0.25), [399])
 
 
-@pytest.mark.parametrize("dt", [0.05, 0.1, 0.3, 0.7])
+@pytest.mark.parametrize("dt", [0.05, 0.1, 0.3, 0.7, 1 / 3, 1 / 9, 1 / 60])
 def test_float64_times_just_below_a_boundary_stay_in_their_step(dt):
     from bmtk.simulator.dpointnet.input_modules.spikes_files_generator import timestamp_steps
 
     steps = np.arange(1, 5000)
-    decimal = np.round(steps * dt, 10)
-    np.testing.assert_array_equal(timestamp_steps(decimal, dt), steps)
-    below = np.nextafter(np.minimum(decimal, steps * dt), 0.0)
+    exact = np.array([float(step * Fraction(dt).limit_denominator(10000)) for step in steps.tolist()])
+    np.testing.assert_array_equal(timestamp_steps(exact, dt), steps)
+    np.testing.assert_array_equal(timestamp_steps(steps * dt, dt), steps)
+    below = np.nextafter(np.minimum(exact, steps * dt), 0.0)
     np.testing.assert_array_equal(timestamp_steps(below, dt), steps - 1)
+
+
+def test_times_near_a_boundary_of_a_fractional_timestep_keep_their_step():
+    from bmtk.simulator.dpointnet.input_modules.spikes_files_generator import timestamp_steps
+
+    np.testing.assert_array_equal(timestamp_steps(np.array([0.1111111111]), 1 / 9), [0])
+    np.testing.assert_array_equal(timestamp_steps(np.array([0.01666666668]), 1 / 60), [1])
 
 
 def test_boundary_steps_keep_grid_and_off_grid_boundaries():

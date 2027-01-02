@@ -1,3 +1,4 @@
+from fractions import Fraction
 import h5py
 import numpy as np
 from glob import glob
@@ -40,8 +41,9 @@ def _read_sonata_h5_spikes(path, population):
 def timestamp_steps(timestamps, dt):
     """Timestep of each spike time: ``floor(time / dt)``, exact for times on the dt grid.
 
-    Division can move a time across its boundary (``0.3 / 0.1 = 2.999...``). A time is on the grid
-    when it is ``step * dt``, or that product as a decimal number, in the stored precision.
+    Division can move a time across its boundary (``0.3 / 0.1 = 2.999...``). Boundaries are taken
+    from ``dt`` as a fraction (0.1 is 1/10), which gives each one correctly rounded. A time is on
+    the grid when it is that boundary, or ``step * dt``, in the stored precision.
     """
     times = np.asarray(timestamps)
     quotient = times.astype(np.float64) / dt
@@ -49,7 +51,9 @@ def timestamp_steps(timestamps, dt):
     if np.frexp(dt)[0] == 0.5:  # a power of two (1, 0.5, 0.25 ms): the division is exact
         return steps.astype(int)
     nearest = np.rint(quotient)
-    boundary = np.round(nearest * dt, 10)
+    ratio = Fraction(float(dt)).limit_denominator(10000)
+    exact = float(ratio) == float(dt)
+    boundary = nearest * ratio.numerator / ratio.denominator if exact else nearest * dt
     dtype = times.dtype if np.issubdtype(times.dtype, np.floating) else np.float64
     on_grid = ((nearest * dt).astype(dtype) == times) | (boundary.astype(dtype) == times)
     below = (steps == nearest) & (times < boundary)
