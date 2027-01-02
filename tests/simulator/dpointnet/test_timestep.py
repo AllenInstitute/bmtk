@@ -240,17 +240,87 @@ def test_representable_times_just_below_a_boundary_stay_in_their_step():
         np.testing.assert_array_equal(timestamp_steps(below, 0.25), [399])
 
 
-def test_millisecond_boundaries_between_steps_are_respected():
-    from bmtk.simulator.dpointnet.tf_utils import step_times_ms
+@pytest.mark.parametrize("dt", [0.05, 0.1, 0.3, 0.7])
+def test_float64_times_just_below_a_boundary_stay_in_their_step(dt):
+    from bmtk.simulator.dpointnet.input_modules.spikes_files_generator import timestamp_steps
 
-    times = step_times_ms(tf.range(30), 1.0).numpy()
-    assert np.nonzero(times >= np.float32(21.003))[0][0] == 22
-    assert np.nonzero(times >= np.float32(21.0))[0][0] == 21
-    for dt in (0.1, 0.3, 0.7):
+    steps = np.arange(1, 5000)
+    decimal = np.round(steps * dt, 10)
+    np.testing.assert_array_equal(timestamp_steps(decimal, dt), steps)
+    below = np.nextafter(np.minimum(decimal, steps * dt), 0.0)
+    np.testing.assert_array_equal(timestamp_steps(below, dt), steps - 1)
+
+
+def test_boundary_steps_keep_grid_and_off_grid_boundaries():
+    from bmtk.simulator.dpointnet.tf_utils import boundary_step
+
+    def first(milliseconds, dt):
+        return boundary_step(tf.constant(milliseconds), dt).numpy()
+
+    np.testing.assert_array_equal(first([21.0, 21.003, 10000.0, 10000.003], 1.0), [21, 22, 10000, 10001])
+    for dt in (0.1, 0.25, 0.3, 0.7, 1.0):
         steps = np.arange(20000)
-        times = step_times_ms(tf.constant(steps), dt).numpy()
-        on_grid = (steps * dt).astype(np.float32)
-        assert np.all(times >= on_grid) and np.all(times[:-1] < on_grid[1:])
+        np.testing.assert_array_equal(first((steps * dt).astype(np.float32), dt), steps)
+        np.testing.assert_array_equal(first((steps * dt).astype(np.float64), dt), steps)
+        np.testing.assert_array_equal(first(((steps + 0.5) * dt).astype(np.float32), dt), steps + 1)
+
+
+def test_learning_rule_windows_use_the_run_timestep_under_float16():
+    from bmtk.simulator.dpointnet.learning_rules.neuron_local import NeuronLocalThreeFactorLearningRule
+
+    rule = object.__new__(NeuronLocalThreeFactorLearningRule)
+    rule.rnn = SimpleNamespace(dt=0.1, _cell=SimpleNamespace(_dt=tf.constant(0.1, tf.float16)))
+    assert rule._dt_ms == 0.1
+    rule.rnn = SimpleNamespace(_cell=SimpleNamespace(_dt=0.25))
+    assert rule._dt_ms == 0.25
+
+
+@pytest.mark.parametrize("mode", ["nest", "legacy"])
+def test_refractory_periods_longer_than_int16_raise(mode):
+    dt = 0.001
+    network, inputs, params = make_cell_spec(mode=mode, return_spec=True)
+    params = {key: value for key, value in params.items() if not key.startswith("use_")}
+    params["dt"] = dt
+    network["node_params"] = dict(network["node_params"])
+    t_ref = np.asarray(network["node_params"]["t_ref"], dtype=float)
+    from bmtk.simulator.dpointnet.cell_models.glif3_cell import GLIF3Cell
+
+    network["node_params"]["t_ref"] = np.full_like(t_ref, 40.0)
+    with pytest.raises(ValueError, match="refractory period is 40000 steps"):
+        GLIF3Cell(network, inputs, **params)
+    network["node_params"]["t_ref"] = np.full_like(t_ref, 5.5)
+    assert GLIF3Cell(network, inputs, **params).t_ref_steps.numpy().max() == 5500
+
+
+def test_one_step_float32_input_delay_is_accepted_in_nest_mode():
+    from bmtk.simulator.dpointnet.cell_models.glif3_cell import GLIF3Cell
+
+    network, inputs, params = make_cell_spec(mode="nest", return_spec=True)
+    params = {key: value for key, value in params.items() if not key.startswith("use_")}
+    params["dt"] = 0.7
+    source = next(iter(inputs.values()))
+    source["delays"] = np.full(len(source["indices"]), 0.7, np.float32)
+    assert float(source["delays"][0]) < 0.7
+    GLIF3Cell(network, inputs, **params)
+    source["delays"] = np.full(len(source["indices"]), 0.6, np.float32)
+    with pytest.raises(ValueError, match="at least one timestep"):
+        GLIF3Cell(network, inputs, **params)
+
+
+def test_bernoulli_rate_above_one_spike_per_step_raises(build):
+    with pytest.raises(ValueError, match="needs more than one spike per 5.0-ms step"):
+        build(5.0, "legacy", module="bernoulli_spikes", inputs={"firing_rate": 250.0})._inferences[0].data_itr.next_spikes()
+
+
+def test_partition_caps_remote_delays_like_local_ones():
+    from bmtk.simulator.dpointnet.cell_models.nest_dynamics import (
+        cap_delays_ms, recurrent_delay_steps, time_steps,
+    )
+
+    for dt, limit in ((0.1, 1.00050001), (0.1, 0.85), (0.7, 2.0), (1.0, 2.5)):
+        delays = np.float32([0.05, 0.7, 1.0, 1.05, 2.0, 2.4, 4.0])
+        local, _ = recurrent_delay_steps(delays, limit, dt, "nest")
+        np.testing.assert_array_equal(time_steps(cap_delays_ms(delays, limit, dt), dt), local)
 
 
 @pytest.mark.parametrize("dt", [0.1, 0.25, 0.7, 1.0])

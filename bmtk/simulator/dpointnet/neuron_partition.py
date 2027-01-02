@@ -21,7 +21,7 @@ import numpy as np
 import tensorflow as tf
 
 from ._options import warn_clipped_delays
-from .cell_models.nest_dynamics import time_steps
+from .cell_models.nest_dynamics import cap_delays_ms, time_steps
 from .direct_recorded_adjoint import SpikeExchange
 from .io_tools import mpi_launch_size  # noqa: F401  (re-exported)
 
@@ -632,7 +632,7 @@ class PartitionContext:
             partition_input["delays"], max_delay, limit, lambda ms: time_steps(ms, dt),
             edges="remote recurrent",
         )
-        partition_input["delays"] = np.clip(partition_input["delays"], dt, limit)
+        partition_input["delays"] = cap_delays_ms(partition_input["delays"], limit, dt)
         self.delay_limit_ms = limit
         inputs = {}
         for adaptor in input_networks:

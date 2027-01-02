@@ -124,10 +124,13 @@ def get_precision_policy_and_dtype(_dtype):
     return mixed_precision, resolved_dtype
 
 
-def step_times_ms(steps, dt):
-    """Float32 times for comparing timesteps with boundaries in milliseconds.
+def boundary_step(milliseconds, dt):
+    """First timestep at or after a time in ms: ``step * dt >= milliseconds`` as an integer.
 
-    Times are raised by four float32 epsilons (relative), so that a boundary on the dt grid
-    includes its own step despite rounding (``9 * 0.7`` is below ``6.3`` in float32).
+    A boundary within float32 rounding of the dt grid is taken to be on it, so ``6.3`` ms is
+    step 9 of ``dt=0.7`` although ``9 * 0.7`` is below ``6.3`` in float32.
     """
-    return tf.cast(steps, tf.float32) * tf.cast(dt, tf.float32) * (1.0 + 2.0**-21)
+    steps = tf.cast(milliseconds, tf.float64) / dt
+    nearest = tf.round(steps)
+    on_grid = tf.abs(steps - nearest) <= 2.0**-23 * tf.abs(steps)
+    return tf.cast(tf.where(on_grid, nearest, tf.math.ceil(steps)), tf.int32)

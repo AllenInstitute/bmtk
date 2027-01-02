@@ -32,6 +32,11 @@ class BernoulliSpikes(InputsGeneratorMod):
         _dtype = self._dtype or dtype
         _seq_len = seq_len or self.rnn.adjusted_seq_len
         self._lam = self._firing_rate*self._dt/1000.0
+        if self._lam > 1:
+            raise ValueError(
+                f'Input "{self.name}": {self._firing_rate} Hz needs more than one spike per '
+                f"{self._dt}-ms step, which Bernoulli input cannot give. Use poisson_spikes."
+            )
 
         def _generator():
             while True:

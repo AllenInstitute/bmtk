@@ -292,9 +292,11 @@ raise for any other ``run.dt``.
 .. note::
 
    Earlier versions did not pass ``run.dt`` to the cell or to the external Poisson,
-   Bernoulli and spike-file generators, which then used 1 ms. Repeat simulations
-   that set ``run.dt`` to another value without also setting
-   ``rnn_cell_params.dt``. Runs with ``run.dt=1.0`` are unaffected.
+   Bernoulli and spike-file generators, which each used 1 ms unless told otherwise.
+   Repeat simulations with another ``run.dt`` unless both the cell
+   (``rnn_cell_params.dt``) and every external input used that same timestep; setting
+   only ``rnn_cell_params.dt`` left the inputs at 1 ms. Runs in which ``run.dt``, the
+   cell and all inputs used 1 ms are unaffected.
 
 Configure internal Poisson BKG
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

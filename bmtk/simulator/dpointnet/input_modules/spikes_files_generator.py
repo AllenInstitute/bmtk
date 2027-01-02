@@ -38,20 +38,22 @@ def _read_sonata_h5_spikes(path, population):
 
 
 def timestamp_steps(timestamps, dt):
-    """Timestep of each spike time: ``floor(time / dt)``, robust for times on the dt grid.
+    """Timestep of each spike time: ``floor(time / dt)``, exact for times on the dt grid.
 
-    A grid time can divide to just below its step (``0.3 / 0.1 = 2.999...``). It is moved up only
-    when it is that step's time, rounded to the stored precision; other times are not changed.
+    Division can move a time across its boundary (``0.3 / 0.1 = 2.999...``). A time is on the grid
+    when it is ``step * dt``, or that product as a decimal number, in the stored precision.
     """
     times = np.asarray(timestamps)
-    if np.frexp(dt)[0] == 0.5:  # a power of two (1, 0.5, 0.25 ms): the division is exact
-        return np.floor(times.astype(np.float64) / dt).astype(int)
     quotient = times.astype(np.float64) / dt
+    steps = np.floor(quotient)
+    if np.frexp(dt)[0] == 0.5:  # a power of two (1, 0.5, 0.25 ms): the division is exact
+        return steps.astype(int)
     nearest = np.rint(quotient)
-    on_grid = np.abs(quotient - nearest) <= 4 * np.finfo(np.float64).eps * np.abs(quotient)
-    if np.issubdtype(times.dtype, np.floating):
-        on_grid |= (nearest * dt).astype(times.dtype) == times
-    return np.where(on_grid, nearest, np.floor(quotient)).astype(int)
+    boundary = np.round(nearest * dt, 10)
+    dtype = times.dtype if np.issubdtype(times.dtype, np.floating) else np.float64
+    on_grid = ((nearest * dt).astype(dtype) == times) | (boundary.astype(dtype) == times)
+    below = (steps == nearest) & (times < boundary)
+    return np.where(on_grid, nearest, np.where(below, nearest - 1, steps)).astype(int)
 
 
 def add_background_noise(spikes_table, noise_rate, dt):

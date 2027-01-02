@@ -67,6 +67,15 @@ def recurrent_delay_steps(delays, limit_ms, dt, mode):
     return np.clip(to_steps(np.maximum(delays, 0), dt), 1, history), history
 
 
+def cap_delays_ms(delays, limit_ms, dt):
+    """NEST delays in ms whose :func:`time_steps` equal ``recurrent_delay_steps(...)[0]``.
+
+    The cap is the whole step that holds ``limit_ms``: float32 clipping at a limit between two
+    steps could round to the other one.
+    """
+    return np.clip(delays, dt, max(1, int(time_steps(limit_ms, dt))) * dt)
+
+
 def integration_coefficients(dt, capacitance, conductance, tau_basis):
     if not np.isfinite(dt) or dt <= 0:
         raise ValueError("dt must be finite and positive")
