@@ -12,6 +12,8 @@ from .._options import UNSET, resolve_renamed_option, validate_bool_option, warn
 from .nest_dynamics import (
     integration_coefficients,
     active_update,
+    legacy_delay_steps,
+    recurrent_delay_steps,
     spike_reset,
     time_steps,
 )
@@ -1858,34 +1860,33 @@ class GLIF3Cell(tf.keras.layers.Layer):
         )  # expand the dimension for processing different receptor types
 
         network_max_delay = np.max(glif_network["synapses"]["delays"], initial=dt)
-        if max_delay is None or max_delay <= 0:
-            self.max_delay = int(np.round(network_max_delay))
-        else:
-            self.max_delay = int(np.round(np.min([network_max_delay, max_delay])))
-        self._delay_limit_ms = self.max_delay
-        if dynamics_mode == "nest":
-            self._delay_limit_ms = float(
-                network_max_delay
-                if max_delay is None or max_delay <= 0
-                else min(network_max_delay, max_delay)
-            )
-            self.max_delay = max(1, int(time_steps(self._delay_limit_ms, dt)))
+        self._delay_limit_ms = float(
+            network_max_delay
+            if max_delay is None or max_delay <= 0
+            else min(network_max_delay, max_delay)
+        )
+        # The spike history length in timesteps (the limit above is in ms).
+        delay_steps = time_steps if dynamics_mode == "nest" else legacy_delay_steps
+        self.max_delay = max(1, int(delay_steps(self._delay_limit_ms, dt)))
         warn_clipped_delays(
             glif_network["synapses"]["delays"], max_delay, self._delay_limit_ms,
-            (lambda ms: time_steps(ms, dt)) if dynamics_mode == "nest"
-            else (lambda ms: np.round(np.asarray(ms) / dt)),
-            # Legacy rounds even the uncapped limit to whole milliseconds.
-            uncapped_limit=network_max_delay if dynamics_mode == "nest"
-            else int(np.round(network_max_delay)),
+            lambda ms: delay_steps(ms, dt),
+            uncapped_limit=network_max_delay,
         )
 
         # Gather the neuron parameters for every neuron
         t_ref_per_neuron = _node_params["t_ref"][self._node_type_ids]
-        t_ref_steps = np.ceil(t_ref_per_neuron / dt).astype(np.int16)
-        if dynamics_mode == "nest":
-            t_ref_steps = time_steps(t_ref_per_neuron, dt).astype(np.int16)
-        t_ref_steps = np.maximum(t_ref_steps, 1)
+        t_ref_steps = (
+            time_steps(t_ref_per_neuron, dt) if dynamics_mode == "nest"
+            else np.ceil(t_ref_per_neuron / dt)
+        )
         max_ref_steps = int(np.max(t_ref_steps))
+        if max_ref_steps > np.iinfo(np.int16).max:
+            raise ValueError(
+                f"The longest refractory period is {max_ref_steps} steps of dt={dt} ms; "
+                f"at most {np.iinfo(np.int16).max} are supported. Use a larger dt."
+            )
+        t_ref_steps = np.maximum(t_ref_steps, 1).astype(np.int16)
         if max_ref_steps > 127:
             self._refractory_state_dtype = tf.int16
             print(
@@ -2119,10 +2120,7 @@ class GLIF3Cell(tf.keras.layers.Layer):
             ).astype(np.float32)
             del target_scale
             # Use the maximum delay to clip the synaptic delays
-            if dynamics_mode == "nest":
-                delays = time_steps(np.clip(delays, dt, self._delay_limit_ms), dt)
-            else:
-                delays = np.round(np.clip(delays, dt, self._delay_limit_ms) / dt).astype(np.int32)
+            delays, _ = recurrent_delay_steps(delays, self._delay_limit_ms, dt, dynamics_mode)
             indices[:, 1] = indices[:, 1] + self._n_neurons * (
                 delays - 1
             )  # Introduce the delays in the presynaptic neuron indices
@@ -2328,7 +2326,10 @@ class GLIF3Cell(tf.keras.layers.Layer):
             input_props["uniform_delay_steps"] = None
             if dynamics_mode == "nest":
                 input_delays = np.asarray(input_network["delays"], dtype=float)
-                if not np.isfinite(input_delays).all() or (input_delays < dt).any():
+                # Compared in NEST ticks: a stored float32 delay of 0.7 is just below 0.7.
+                if not np.isfinite(input_delays).all() or (
+                    np.rint(input_delays * 1000) < np.rint(dt * 1000)
+                ).any():
                     raise ValueError(
                         "NEST input delays must be finite and at least one timestep"
                     )

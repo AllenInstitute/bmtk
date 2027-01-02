@@ -2,6 +2,7 @@ import tensorflow as tf
 import os
 import numpy as np
 
+from .._options import require_one_ms_timestep
 from . import loss_utils
 from ..spike_summary import SpikeSummary
 from .streaming import StreamingSpikeLoss
@@ -103,6 +104,7 @@ class SynchronizationLoss(tf.keras.layers.Layer, StreamingSpikeLoss):
         **kwargs,
     ):
         super(SynchronizationLoss, self).__init__(dtype=dtype)
+        require_one_ms_timestep(rnn, type(self).__name__)
         self._rnn = rnn
         self._network = rnn.recurrent_network
         self._sync_cost = sync_cost

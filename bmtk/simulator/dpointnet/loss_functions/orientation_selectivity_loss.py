@@ -3,6 +3,7 @@ import os
 import numpy as np
 import pandas as pd
 
+from .._options import require_one_ms_timestep
 from . import loss_utils
 from .streaming import StreamingSpikeLoss
 
@@ -12,6 +13,7 @@ class OrientationSelectivityLoss(StreamingSpikeLoss):
                  core_mask=None, method="crowd_osi", subtraction_ratio=1.0, layer_info=None,
                  data_dir='GLIF_network', neuropixels_df="Neuropixels_data/v1_OSI_DSI_DF.csv",
                  ema_decay=0.95, use_ema_normalizer=True, annulus_loss_weight=0.0, **kwargs):
+        require_one_ms_timestep(rnn, type(self).__name__)
         self._rnn = rnn
         self._network = rnn.recurrent_network
         self._osi_cost = osi_cost

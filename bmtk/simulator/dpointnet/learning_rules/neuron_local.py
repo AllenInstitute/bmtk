@@ -3,6 +3,7 @@ import tensorflow as tf
 from .. import large_tensors
 
 from .eprop import EPropLearningRule
+from ..tf_utils import boundary_step
 
 
 def _find_target(targets, key):
@@ -172,13 +173,12 @@ class NeuronLocalThreeFactorLearningRule(EPropLearningRule):
         else:
             readout_mask = readout_mask[tf.newaxis, :]
 
-        dt = tf.cast(self.rnn._cell._dt, tf.float32)
-        time_ms = tf.cast(tf.range(seq_len), tf.float32) * dt
-        response_start = self.cue_duration_ms + delays
+        response_start = self.cue_duration_ms + tf.cast(delays, tf.float64)
+        response_end = response_start + self.response_window_ms
+        steps = tf.range(seq_len)
         response_mask = tf.logical_and(
-            time_ms[tf.newaxis, :] >= response_start[:, tf.newaxis],
-            time_ms[tf.newaxis, :]
-            < response_start[:, tf.newaxis] + self.response_window_ms,
+            steps[tf.newaxis, :] >= boundary_step(response_start, self._dt_ms)[:, tf.newaxis],
+            steps[tf.newaxis, :] < boundary_step(response_end, self._dt_ms)[:, tf.newaxis],
         )
         return (
             high_pool,
@@ -186,6 +186,12 @@ class NeuronLocalThreeFactorLearningRule(EPropLearningRule):
             tf.cast(response_mask[:, :, tf.newaxis], tf.float32),
             self.high_target_rate_hz,
         )
+
+    @property
+    def _dt_ms(self):
+        """The configured timestep; the cell's copy has the (possibly float16) state precision."""
+        dt = getattr(self.rnn, "dt", None)
+        return float(self.rnn._cell._dt if dt is None else dt)
 
     def _cue_memory(self, observations, pseudo_derivative):
         dt = tf.cast(self.rnn._cell._dt, tf.float32)
@@ -195,9 +201,9 @@ class NeuronLocalThreeFactorLearningRule(EPropLearningRule):
         else:
             signal = tf.cast(pseudo_derivative, tf.float32)
         seq_len = tf.shape(signal, out_type=tf.int32)[1]
-        time_ms = tf.cast(tf.range(seq_len), tf.float32) * dt
         cue_mask = tf.cast(
-            time_ms[tf.newaxis, :, tf.newaxis] < self.cue_duration_ms,
+            tf.range(seq_len)[tf.newaxis, :, tf.newaxis]
+            < boundary_step(self.cue_duration_ms, self._dt_ms),
             tf.float32,
         )
         return (1.0 - decay) * self._trace(signal * cue_mask, decay)
@@ -250,6 +256,7 @@ class NeuronLocalThreeFactorLearningRule(EPropLearningRule):
         post_memory_by_time = tf.transpose(post_memory_signal, [1, 2, 0])
         dt = tf.cast(self.rnn._cell._dt, tf.float32)
         decay = tf.exp(-dt / tf.cast(self.cue_memory_tau_ms, tf.float32))
+        cue_steps = boundary_step(self.cue_duration_ms, self._dt_ms)
 
         if surface.source == "recurrent":
             n_neurons = self.rnn._cell._n_neurons
@@ -336,7 +343,7 @@ class NeuronLocalThreeFactorLearningRule(EPropLearningRule):
                     )
                 cue_event = tf.logical_and(
                     source_event_times >= 0,
-                    tf.cast(source_event_times, tf.float32) * dt < self.cue_duration_ms,
+                    source_event_times < cue_steps,
                 )
                 new_eligibility = (
                     decay * eligibility

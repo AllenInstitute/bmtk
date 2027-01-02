@@ -1,4 +1,5 @@
 import tensorflow as tf
+from ..tf_utils import boundary_step
 
 
 def _find_target(targets, key):
@@ -28,12 +29,11 @@ def population_rate_logits(
     temperature_hz,
 ):
     spikes = tf.cast(spikes, tf.float32)
-    delays_ms = tf.reshape(tf.cast(delays_ms, tf.float32), [-1])
-    time_ms = tf.cast(tf.range(tf.shape(spikes)[1]), tf.float32) * dt_ms
-    starts = cue_duration_ms + delays_ms
+    starts = cue_duration_ms + tf.reshape(tf.cast(delays_ms, tf.float64), [-1])
+    steps = tf.range(tf.shape(spikes)[1])
     response_mask = tf.logical_and(
-        time_ms[tf.newaxis, :] >= starts[:, tf.newaxis],
-        time_ms[tf.newaxis, :] < starts[:, tf.newaxis] + response_window_ms,
+        steps[tf.newaxis, :] >= boundary_step(starts, dt_ms)[:, tf.newaxis],
+        steps[tf.newaxis, :] < boundary_step(starts + response_window_ms, dt_ms)[:, tf.newaxis],
     )
     response_mask = tf.cast(response_mask[:, :, tf.newaxis], tf.float32)
     duration_seconds = response_window_ms / 1000.0

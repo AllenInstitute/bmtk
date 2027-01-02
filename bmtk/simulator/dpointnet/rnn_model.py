@@ -20,7 +20,7 @@ from .loss_functions import LossModules, import_loss_modules
 from .learning_rules import LearningRules
 from . import optimizers
 from .training import TrainingEngine
-from ._options import UNSET
+from ._options import UNSET, require_run_timestep, timestep_ms
 from .callbacks import callback_classes
 from .id_maps import TFIDMap
 from .weights import ModelWeights
@@ -179,7 +179,7 @@ class RNN:
         if self.precision_report is not None:
             io.log_info(f"DPointNet resolved precision: {self.precision_report}")
         self.seq_len = seq_len
-        self.dt = dt
+        self.dt = timestep_ms(dt)
         self.default_seed = default_seed
 
         self.batch_size = batch_size
@@ -486,6 +486,20 @@ class RNN:
                 cell_params["hard_reset"] = False
         return cell_params
 
+    def _resolve_cell_dt(self, cell_params):
+        """The cell integrates with the run's timestep; a different cell timestep is an error."""
+        dt = float(self.dt)
+        if not np.isfinite(dt) or dt <= 0:
+            raise ValueError(f"run.dt must be finite and positive (ms); got {self.dt!r}.")
+        if cell_params.get("dt") is not None:
+            require_run_timestep(cell_params["dt"], self.dt, "rnn_cell_params")
+        elif not issubclass(self.cell_cls, GLIF3Cell):
+            # A custom cell that has no dt argument keeps its own timestep.
+            parameters = inspect.signature(self.cell_cls.__init__).parameters
+            if "dt" not in parameters:
+                return
+        cell_params["dt"] = dt
+
     def _prepare_training_model(self):
         if getattr(getattr(self, "_cell", None), "_compact_recurrent", None) is not None:
             raise ValueError("Cannot train a compact inference model; rebuild with standard connectivity.")
@@ -517,6 +531,7 @@ class RNN:
         cell_params = self._resolve_cell_params(
             training=training, check_built=not rebuild
         )
+        self._resolve_cell_dt(cell_params)
         if self._model_built and not rebuild:
             io.log_debug('Model already built. Skipping.')
             return
@@ -1374,6 +1389,7 @@ class RNN:
                         raise ValueError(f'Missing "name" for ')
                     mod_name = mod_params['name']
 
+                require_run_timestep(mod_params.get("dt"), self.dt, f'Input "{mod_name}"')
                 input_population = mod_params['node_set']
                 input_network = self.get_input_network(input_population)
 

@@ -8,6 +8,23 @@ import numpy as np
 UNSET = object()
 
 
+def timestep_ms(dt):
+    """``dt`` without the widening error of narrow NumPy floats (``float32(0.1)`` is 0.1)."""
+    if isinstance(dt, np.floating) and not isinstance(dt, float):
+        return float(np.format_float_positional(dt))
+    return dt
+
+
+def require_run_timestep(dt, run_dt, setting):
+    """Raise when ``setting`` asks for a timestep other than ``run.dt``."""
+    if dt is not None and not np.isclose(
+            float(timestep_ms(dt)), float(timestep_ms(run_dt)), rtol=1e-9, atol=0):
+        raise ValueError(
+            f"{setting} dt={dt} ms differs from run.dt={run_dt} ms. Set only run.dt; "
+            "the cell and all inputs use it."
+        )
+
+
 def normalize_sonata_compression(compression):
     if compression is None:
         return None
@@ -133,3 +150,10 @@ def validate_bool_option(value, name, *, allow_auto=False, unwrap_numpy=False):
             return "auto"
         raise ValueError(f'{name} must be true, false, or "auto".')
     raise ValueError(f"{name} must be true or false.")
+
+
+def require_one_ms_timestep(rnn, name):
+    """Raise for a component whose arithmetic assumes one timestep per millisecond."""
+    dt = getattr(rnn, "dt", None)
+    if dt is not None and abs(float(dt) - 1.0) > 1e-9:
+        raise ValueError(f"{name} supports only run.dt=1.0 ms; got {dt} ms.")
